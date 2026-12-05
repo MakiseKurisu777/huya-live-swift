@@ -18,7 +18,8 @@ final class HuyaAuth: ObservableObject {
     private let uidKey = "huya.uid"
     private let nickKey = "huya.nickname"
 
-    init() {
+    /// 供 SwiftUI 属性初始化器在非隔离上下文里构造。
+    nonisolated init() {
         cookie = store.string(forKey: cookieKey) ?? ""
         uid = Int64(store.string(forKey: uidKey) ?? "") ?? 0
         nickname = store.string(forKey: nickKey) ?? ""
