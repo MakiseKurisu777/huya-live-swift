@@ -19,6 +19,7 @@ struct HuyaLiveApp: App {
 }
 
 struct RootView: View {
+    @EnvironmentObject private var auth: HuyaAuth
     @State private var selection = 0
 
     var body: some View {
@@ -39,6 +40,7 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(3)
         }
+        .onAppear { auth.restore() }
     }
 }
 
