@@ -16,6 +16,9 @@ final class HuyaDanmaku: ObservableObject {
     private var presenterUid: Int64 = 0
     private let maxMessages = 200
 
+    /// 供 SwiftUI 属性初始化器在非隔离上下文里构造。
+    nonisolated init() {}
+
     func start(topSid: Int64, presenterUid: Int64) {
         stop()
         guard topSid > 0 else { return }
