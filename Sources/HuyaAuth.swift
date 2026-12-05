@@ -18,12 +18,8 @@ final class HuyaAuth: ObservableObject {
     private let uidKey = "huya.uid"
     private let nickKey = "huya.nickname"
 
-    /// 供 SwiftUI 属性初始化器在非隔离上下文里构造。
-    nonisolated init() {
-        cookie = store.string(forKey: cookieKey) ?? ""
-        uid = Int64(store.string(forKey: uidKey) ?? "") ?? 0
-        nickname = store.string(forKey: nickKey) ?? ""
-    }
+    /// 供 SwiftUI 属性初始化器在非隔离上下文里构造，登录态由 restore 读取。
+    nonisolated init() {}
 
     var isLoggedIn: Bool { !cookie.isEmpty && uid > 0 }
 
@@ -31,6 +27,13 @@ final class HuyaAuth: ObservableObject {
     var viewerUid: Int64 {
         if uid > 0 { return uid }
         return anonymousUid
+    }
+
+    /// 从本地恢复登录态。
+    func restore() {
+        cookie = store.string(forKey: cookieKey) ?? ""
+        uid = Int64(store.string(forKey: uidKey) ?? "") ?? 0
+        nickname = store.string(forKey: nickKey) ?? ""
     }
 
     /// 取得匿名观众身份。失败时保持为 0，签名会回退到本地兜底 uid。
@@ -68,10 +71,5 @@ final class HuyaAuth: ObservableObject {
         store.removeObject(forKey: cookieKey)
         store.removeObject(forKey: uidKey)
         store.removeObject(forKey: nickKey)
-    }
-
-    /// 请求房间页时附加的 Cookie 头。
-    var cookieHeader: String? {
-        cookie.isEmpty ? nil : cookie
     }
 }
