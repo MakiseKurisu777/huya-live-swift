@@ -10,6 +10,9 @@ final class PlayerModel: ObservableObject {
     private(set) var player: AVPlayer?
     private var refreshTask: Task<Void, Never>?
 
+    /// 供 SwiftUI 属性初始化器在非隔离上下文里构造。
+    nonisolated init() {}
+
     func play(_ url: URL) {
         failure = nil
         let item = AVPlayerItem(url: url)
