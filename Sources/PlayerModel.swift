@@ -38,6 +38,7 @@ final class PlayerModel: ObservableObject {
         } else {
             let created = AVPlayer(playerItem: item)
             created.automaticallyWaitsToMinimizeStalling = true
+            created.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             player = created
         }
         player?.play()
@@ -58,13 +59,36 @@ final class PlayerModel: ObservableObject {
     }
 }
 
-/// 使用 AVKit 的标准播放控件：进度拖动、全屏与系统旋转都由系统提供。
+/// AVKit 的系统播放器容器：播放/暂停、全屏横屏、画中画都由系统控件提供。
+struct PlayerContainer: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.showsPlaybackControls = true
+        controller.allowsPictureInPicturePlayback = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.entersFullScreenWhenPlaybackBegins = false
+        controller.exitsFullScreenWhenPlaybackEnds = true
+        controller.requiresLinearPlayback = false
+        controller.player = player
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player {
+            controller.player = player
+        }
+    }
+}
+
+/// 播放器视图。
 struct PlayerView: View {
     @ObservedObject var player: PlayerModel
 
     var body: some View {
         if let avPlayer = player.player {
-            VideoPlayer(player: avPlayer)
+            PlayerContainer(player: avPlayer)
         } else {
             Rectangle()
                 .fill(.black)
@@ -75,16 +99,27 @@ struct PlayerView: View {
     }
 }
 
-/// 弹幕浮层。显示最近若干条聊天弹幕，不拦截手势；字号、透明度与条数来自全局设置。
+/// 弹幕浮层。显示最近若干条消息，不拦截手势；字号、透明度、条数与屏蔽词来自全局设置。
 struct DanmakuOverlayView: View {
     @ObservedObject var danmaku: HuyaDanmaku
     @EnvironmentObject private var settings: AppSettings
 
+    private var visible: [HuyaDanmakuMessage] {
+        let keywords = settings.danmakuKeywords
+        guard !keywords.isEmpty else { return Array(danmaku.messages.suffix(settings.danmakuMaxCount)) }
+        let filtered = danmaku.messages.filter { message in
+            guard case .chat = message.kind else { return true }
+            return !keywords.contains { message.content.localizedCaseInsensitiveContains($0) }
+        }
+        return Array(filtered.suffix(settings.danmakuMaxCount))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Spacer(minLength: 0)
-            ForEach(danmaku.messages.suffix(settings.danmakuMaxCount)) { message in
-                if case .chat = message.kind {
+            ForEach(visible) { message in
+                switch message.kind {
+                case .chat:
                     Text(message.content)
                         .font(.system(size: settings.danmakuFontSize))
                         .foregroundStyle(.white)
@@ -92,6 +127,24 @@ struct DanmakuOverlayView: View {
                         .padding(.vertical, 3)
                         .background(.black.opacity(0.4), in: Capsule())
                         .opacity(settings.danmakuOpacity)
+                case .gift(let giftName):
+                    Text("\(message.userName) 送出 \(giftName)")
+                        .font(.system(size: settings.danmakuFontSize))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.4), in: Capsule())
+                        .opacity(settings.danmakuOpacity)
+                case .system:
+                    Text("系统：\(message.userName)")
+                        .font(.system(size: max(settings.danmakuFontSize - 2, 10)))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.3), in: Capsule())
+                        .opacity(settings.danmakuOpacity)
+                case .popularity:
+                    EmptyView()
                 }
             }
         }
