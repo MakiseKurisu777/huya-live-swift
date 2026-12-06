@@ -53,6 +53,8 @@ final class AppSettings: ObservableObject {
     @Published var danmakuFontSize: Double = 14
     @Published var danmakuOpacity: Double = 0.85
     @Published var danmakuMaxCount: Int = 6
+    /// 弹幕屏蔽词，逗号分隔。
+    @Published var danmakuKeywordsText: String = ""
     @Published var lastQualityBitRate: Int = -1
     @Published var pinnedAreas: [HuyaArea] = []
     /// 是否已经初始化过「我的分区」，避免用户清空后又被默认填充。
@@ -68,6 +70,7 @@ final class AppSettings: ObservableObject {
         static let danmakuFontSize = "settings.danmakuFontSize"
         static let danmakuOpacity = "settings.danmakuOpacity"
         static let danmakuMaxCount = "settings.danmakuMaxCount"
+        static let danmakuKeywordsText = "settings.danmakuKeywordsText"
         static let lastQualityBitRate = "settings.lastQualityBitRate"
         static let pinnedAreas = "settings.pinnedAreas"
         static let pinnedInitialized = "settings.pinnedInitialized"
@@ -101,6 +104,7 @@ final class AppSettings: ObservableObject {
             danmakuMaxCount = store.integer(forKey: Keys.danmakuMaxCount)
         }
         lastQualityBitRate = store.integer(forKey: Keys.lastQualityBitRate)
+        danmakuKeywordsText = store.string(forKey: Keys.danmakuKeywordsText) ?? ""
         if let data = store.data(forKey: Keys.pinnedAreas),
            let areas = try? JSONDecoder().decode([HuyaArea].self, from: data) {
             pinnedAreas = areas
@@ -116,11 +120,20 @@ final class AppSettings: ObservableObject {
         store.set(danmakuFontSize, forKey: Keys.danmakuFontSize)
         store.set(danmakuOpacity, forKey: Keys.danmakuOpacity)
         store.set(danmakuMaxCount, forKey: Keys.danmakuMaxCount)
+        store.set(danmakuKeywordsText, forKey: Keys.danmakuKeywordsText)
         store.set(lastQualityBitRate, forKey: Keys.lastQualityBitRate)
         if let data = try? JSONEncoder().encode(pinnedAreas) {
             store.set(data, forKey: Keys.pinnedAreas)
         }
         store.set(pinnedInitialized, forKey: Keys.pinnedInitialized)
+    }
+
+    /// 解析后的弹幕屏蔽词。
+    var danmakuKeywords: [String] {
+        danmakuKeywordsText
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     /// 按默认清晰度策略挑一个档位。
