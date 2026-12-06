@@ -1,10 +1,13 @@
 import SwiftUI
 
-/// 某个游戏分区下的房间。
+/// 某个游戏分区下的房间。支持滚动到底自动加载下一页。
 struct AreaRoomsView: View {
     let area: HuyaArea
     @State private var rooms: [HuyaRoom] = []
+    @State private var page = 1
     @State private var isLoading = false
+    @State private var isLoadingMore = false
+    @State private var hasMore = true
     @State private var errorMessage: String?
 
     private let columns = [GridItem(.adaptive(minimum: 168), spacing: 12)]
@@ -17,6 +20,17 @@ struct AreaRoomsView: View {
                         RoomCardView(room: room)
                     }
                     .buttonStyle(.plain)
+                    .onAppear {
+                        if room.id == rooms.last?.id {
+                            Task { await loadMore() }
+                        }
+                    }
+                }
+
+                if isLoadingMore {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
                 }
             }
             .padding(.horizontal, 12)
@@ -46,18 +60,43 @@ struct AreaRoomsView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            rooms = try await HuyaAPI.rooms(gameId: area.id, page: 1)
+            let result = try await HuyaAPI.rooms(gameId: area.id, page: 1)
+            rooms = result
+            page = 1
+            hasMore = !result.isEmpty
         } catch {
             errorMessage = error.localizedDescription
         }
     }
+
+    private func loadMore() async {
+        guard hasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let next = try await HuyaAPI.rooms(gameId: area.id, page: page + 1)
+            if next.isEmpty {
+                hasMore = false
+                return
+            }
+            var seen = Set(rooms.map(\.roomId))
+            rooms.append(contentsOf: next.filter { seen.insert($0.roomId).inserted })
+            page += 1
+        } catch {
+            hasMore = false
+        }
+    }
 }
 
-/// 搜索。虎牙搜索只返回正在直播的房间。
+/// 搜索。虎牙搜索只返回正在直播的房间；没开播的主播会显示头像并可进入主播主页。
 struct SearchView: View {
+    @EnvironmentObject private var store: LocalStore
     @State private var keyword = ""
     @State private var rooms: [HuyaRoom] = []
+    @State private var page = 1
     @State private var isSearching = false
+    @State private var isLoadingMore = false
+    @State private var hasMore = true
     @State private var errorMessage: String?
     @State private var hasSearched = false
 
@@ -66,16 +105,33 @@ struct SearchView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 14) {
-                    ForEach(rooms) { room in
-                        NavigationLink(value: room) {
-                            RoomCardView(room: room)
-                        }
-                        .buttonStyle(.plain)
+                VStack(alignment: .leading, spacing: 12) {
+                    if !hasSearched, !store.keywords.isEmpty {
+                        historySection
                     }
+
+                    LazyVGrid(columns: columns, spacing: 14) {
+                        ForEach(rooms) { room in
+                            NavigationLink(value: room) {
+                                RoomCardView(room: room)
+                            }
+                            .buttonStyle(.plain)
+                            .onAppear {
+                                if room.id == rooms.last?.id {
+                                    Task { await loadMore() }
+                                }
+                            }
+                        }
+
+                        if isLoadingMore {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
             }
             .navigationTitle("搜索")
             .navigationDestination(for: HuyaRoom.self) { room in
@@ -118,7 +174,7 @@ struct SearchView: View {
                     ErrorPlaceholder(message: errorMessage) { await search() }
                 } else if hasSearched && rooms.isEmpty {
                     ContentUnavailableView.search(text: keyword)
-                } else if !hasSearched {
+                } else if !hasSearched && store.keywords.isEmpty {
                     ContentUnavailableView(
                         "搜索开播中的房间",
                         systemImage: "magnifyingglass",
@@ -129,6 +185,39 @@ struct SearchView: View {
         }
     }
 
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("搜索历史")
+                    .font(.headline)
+                Spacer()
+                Button("清空") {
+                    store.clearKeywords()
+                }
+                .font(.caption)
+            }
+
+            ForEach(store.keywords, id: \.self) { word in
+                Button {
+                    keyword = word
+                    Task { await search() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(word)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+    }
+
     private func search() async {
         let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSearching else { return }
@@ -136,10 +225,33 @@ struct SearchView: View {
         errorMessage = nil
         defer { isSearching = false }
         do {
-            rooms = try await HuyaAPI.search(keyword: text, page: 1)
+            let result = try await HuyaAPI.search(keyword: text, page: 1)
+            rooms = result
+            page = 1
+            hasMore = !result.isEmpty
             hasSearched = true
+            store.addKeyword(text)
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadMore() async {
+        let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasMore, !isSearching, !isLoadingMore, !text.isEmpty else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let next = try await HuyaAPI.search(keyword: text, page: page + 1)
+            if next.isEmpty {
+                hasMore = false
+                return
+            }
+            var seen = Set(rooms.map(\.roomId))
+            rooms.append(contentsOf: next.filter { seen.insert($0.roomId).inserted })
+            page += 1
+        } catch {
+            hasMore = false
         }
     }
 }
