@@ -33,7 +33,7 @@ struct HuyaArea: Identifiable, Hashable, Codable {
     let parentId: String
 }
 
-struct HuyaRoom: Identifiable, Hashable {
+struct HuyaRoom: Identifiable, Hashable, Codable {
     let roomId: String
     let title: String
     let nick: String
@@ -68,7 +68,7 @@ struct HuyaLine: Hashable {
 }
 
 /// 主播资料，来自房间页 `roomInfo.tProfileInfo`。
-struct HuyaProfile: Hashable {
+struct HuyaProfile: Hashable, Codable {
     let uid: Int64
     let nick: String
     let avatar: String
@@ -93,6 +93,10 @@ struct HuyaRoomDetail {
     let isLiving: Bool
     let profile: HuyaProfile?
     let replay: HuyaReplay?
+    /// 主播公告，房间页 `welcomeText`。
+    let notice: String
+    /// 相关推荐直播，房间页 `roomRecommendLiveList`。
+    let recommends: [HuyaRoom]
 }
 
 /// 弹幕消息。
@@ -100,6 +104,10 @@ struct HuyaDanmakuMessage: Identifiable, Equatable {
     enum Kind: Equatable {
         case chat
         case popularity(Int64)
+        /// 礼物消息，携带礼物名。
+        case gift(giftName: String)
+        /// 系统类消息（贵族进场等）。
+        case system
     }
 
     let id: UUID
