@@ -26,7 +26,7 @@ struct HuyaCategory: Identifiable, Hashable {
 }
 
 /// 二级分区（游戏）。
-struct HuyaArea: Identifiable, Hashable {
+struct HuyaArea: Identifiable, Hashable, Codable {
     let id: String
     let name: String
     let pic: String
@@ -67,6 +67,19 @@ struct HuyaLine: Hashable {
     let presenterUid: Int64
 }
 
+/// 主播资料，来自房间页 `roomInfo.tProfileInfo`。
+struct HuyaProfile: Hashable {
+    let uid: Int64
+    let nick: String
+    let avatar: String
+    let roomId: String
+}
+
+/// 直播回放，来自房间页 `roomInfo.tReplayInfo.tReplayVideoInfo`。
+struct HuyaReplay: Hashable {
+    let url: String
+}
+
 struct HuyaRoomDetail {
     let room: HuyaRoom
     let lines: [HuyaLine]
@@ -76,7 +89,10 @@ struct HuyaRoomDetail {
     let subSid: Int64
     /// 主播 uid，用于识别直播结束推送。
     let presenterUid: Int64
+    /// 房间页 `eLiveStatus`：实测 2 为直播中，3 为未开播，1 为在列表中但没有流。
     let isLiving: Bool
+    let profile: HuyaProfile?
+    let replay: HuyaReplay?
 }
 
 /// 弹幕消息。
