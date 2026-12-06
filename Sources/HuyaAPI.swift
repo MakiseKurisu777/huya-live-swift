@@ -200,10 +200,13 @@ enum HuyaAPI {
 
     /// 房间详情。
     ///
-    /// 虎牙房间页已改版：直播数据不再放在 `TT_ROOM_DATA` / `stream` 里，
-    /// 而是内嵌在 `window.HNF_GLOBAL_INIT` 中，结构为
-    /// `roomInfo.tLiveInfo`（房间信息）与 `tLiveInfo.tLiveStreamInfo`（线路与画质）。
+    /// 虎牙房间页已改版：直播数据放在 `window.HNF_GLOBAL_INIT` 里，结构为
+    /// `roomInfo.tLiveInfo`（房间信息）、`tLiveInfo.tLiveStreamInfo`（线路与画质）、
+    /// `roomInfo.tProfileInfo`（主播资料）、`roomInfo.tReplayInfo`（回放）。
     /// 房间页必须用浏览器 UA 请求，SDK UA 只会拿到不含数据的空壳页。
+    ///
+    /// 是否在直播以 `roomInfo.eLiveStatus` 为准：实测 2 为直播中，3 为未开播，
+    /// 1 为出现在列表里但没有流。用「有没有流」判断会把未开播的房间误报成解析失败。
     static func roomDetail(roomId: String) async throws -> HuyaRoomDetail {
         let data = try await get("\(base)/\(roomId)", headers: browserHeaders())
         guard let html = String(data: data, encoding: .utf8),
@@ -214,31 +217,29 @@ enum HuyaAPI {
         }
 
         let roomInfo = root["roomInfo"]
-        guard let live = roomInfo?["tLiveInfo"], live["sNick"] != nil else {
-            throw HuyaError.notLiving
-        }
-
-        let streamInfo = live["tLiveStreamInfo"]
-        let entries = streamInfo?["vStreamInfo"]?["value"]?.array ?? []
-        guard !entries.isEmpty else { throw HuyaError.notLiving }
+        let live = roomInfo?["tLiveInfo"]
+        let profileInfo = roomInfo?["tProfileInfo"]
+        let isLiving = (roomInfo?["eLiveStatus"]?.intValue ?? 0) == 2
+        let streamInfo = live?["tLiveStreamInfo"]
 
         var lines: [HuyaLine] = []
-        for item in entries {
-            guard let hlsBase = item["sHlsUrl"]?.nonEmpty else { continue }
-            lines.append(
-                HuyaLine(
-                    cdnBase: httpsURL(hlsBase),
-                    streamName: item["sStreamName"]?.stringValue ?? "",
-                    antiCode: item["sHlsAntiCode"]?.stringValue ?? "",
-                    cdnType: item["sCdnType"]?.stringValue ?? "",
-                    suffix: item["sHlsUrlSuffix"]?.nonEmpty ?? "m3u8",
-                    channelId: item["lChannelId"]?.intValue ?? 0,
-                    subChannelId: item["lSubChannelId"]?.intValue ?? 0,
-                    presenterUid: item["lPresenterUid"]?.intValue ?? 0
+        if isLiving {
+            for item in streamInfo?["vStreamInfo"]?["value"]?.array ?? [] {
+                guard let hlsBase = item["sHlsUrl"]?.nonEmpty else { continue }
+                lines.append(
+                    HuyaLine(
+                        cdnBase: httpsURL(hlsBase),
+                        streamName: item["sStreamName"]?.stringValue ?? "",
+                        antiCode: item["sHlsAntiCode"]?.stringValue ?? "",
+                        cdnType: item["sCdnType"]?.stringValue ?? "",
+                        suffix: item["sHlsUrlSuffix"]?.nonEmpty ?? "m3u8",
+                        channelId: item["lChannelId"]?.intValue ?? 0,
+                        subChannelId: item["lSubChannelId"]?.intValue ?? 0,
+                        presenterUid: item["lPresenterUid"]?.intValue ?? 0
+                    )
                 )
-            )
+            }
         }
-        guard !lines.isEmpty else { throw HuyaError.noPlayback }
 
         var qualities: [HuyaQuality] = []
         var seenBitRates = Set<Int>()
@@ -249,34 +250,53 @@ enum HuyaAPI {
             guard seenBitRates.insert(bitRate).inserted else { continue }
             qualities.append(HuyaQuality(bitRate: bitRate, name: name))
         }
-        if qualities.isEmpty {
-            qualities = [HuyaQuality(bitRate: 0, name: "原画")]
+        // 页面只列出部分档位；实测这些码率在 AL / TX 线路上同样可播。
+        // 补充项用码率命名，不编造虎牙的档位名；每一项都会在播放前实测可用才显示。
+        for bitRate in [2000, 1200, 800, 500, 0] {
+            guard seenBitRates.insert(bitRate).inserted else { continue }
+            qualities.append(HuyaQuality(bitRate: bitRate, name: bitRate == 0 ? "原画" : "\(bitRate)K"))
         }
 
-        let primary = lines[0]
         let room = HuyaRoom(
             roomId: roomId,
-            title: live["sIntroduction"]?.nonEmpty ?? live["sRoomName"]?.nonEmpty ?? "",
-            nick: live["sNick"]?.stringValue ?? "",
-            avatar: httpsURL(live["sAvatar180"]?.stringValue ?? ""),
-            cover: httpsURL(live["sScreenshot"]?.stringValue ?? ""),
-            areaName: live["sGameFullName"]?.stringValue ?? "",
-            popularity: live["lTotalCount"]?.nonEmpty ?? live["lUserCount"]?.stringValue ?? "",
-            isPaid: parsePaid(live["iIsRoomPay"])
+            title: live?["sIntroduction"]?.nonEmpty ?? live?["sRoomName"]?.nonEmpty ?? "",
+            nick: live?["sNick"]?.nonEmpty ?? profileInfo?["sNick"]?.stringValue ?? "",
+            avatar: httpsURL(live?["sAvatar180"]?.stringValue ?? profileInfo?["sAvatar180"]?.stringValue ?? ""),
+            cover: httpsURL(live?["sScreenshot"]?.stringValue ?? ""),
+            areaName: live?["sGameFullName"]?.stringValue ?? "",
+            popularity: live?["lTotalCount"]?.nonEmpty ?? live?["lUserCount"]?.stringValue ?? "",
+            isPaid: parsePaid(live?["iIsRoomPay"])
         )
 
-        let presenterUid = primary.presenterUid > 0
-            ? primary.presenterUid
-            : (live["lUid"]?.intValue ?? 0)
+        var profile: HuyaProfile?
+        if let profileInfo, let nick = profileInfo["sNick"]?.nonEmpty {
+            profile = HuyaProfile(
+                uid: profileInfo["lUid"]?.intValue ?? 0,
+                nick: nick,
+                avatar: httpsURL(profileInfo["sAvatar180"]?.stringValue ?? ""),
+                roomId: profileInfo["lProfileRoom"]?.stringValue ?? roomId
+            )
+        }
+
+        var replay: HuyaReplay?
+        if let url = roomInfo?["tReplayInfo"]?["tReplayVideoInfo"]?["sHlsUrl"]?.nonEmpty, !url.isEmpty {
+            replay = HuyaReplay(url: httpsURL(url))
+        }
+
+        let primary = lines.first
+        let linePresenter = primary?.presenterUid ?? 0
+        let presenterUid = linePresenter > 0 ? linePresenter : (live?["lUid"]?.intValue ?? 0)
 
         return HuyaRoomDetail(
             room: room,
             lines: lines,
             qualities: qualities,
-            topSid: primary.channelId,
-            subSid: primary.subChannelId,
+            topSid: primary?.channelId ?? 0,
+            subSid: primary?.subChannelId ?? 0,
             presenterUid: presenterUid,
-            isLiving: true
+            isLiving: isLiving,
+            profile: profile,
+            replay: replay
         )
     }
 
