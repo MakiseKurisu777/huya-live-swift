@@ -5,6 +5,7 @@ import WebKit
 struct SettingsView: View {
     @EnvironmentObject private var auth: HuyaAuth
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var store: LocalStore
     @State private var showLogin = false
     @State private var cacheCleared = false
 
@@ -68,12 +69,24 @@ struct SettingsView: View {
                         Slider(value: $settings.danmakuOpacity, in: 0.3...1, step: 0.05)
                     }
                     Stepper("最多显示 \(settings.danmakuMaxCount) 条", value: $settings.danmakuMaxCount, in: 1...20)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("屏蔽词（逗号分隔）")
+                            .font(.subheadline)
+                        TextField("例如：加群,广告", text: $settings.danmakuKeywordsText)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
 
                 Section("通用") {
                     Button("清除封面缓存") {
                         URLCache.shared.removeAllCachedResponses()
                         cacheCleared = true
+                    }
+                    Button("清空观看历史") {
+                        store.clearHistory()
+                    }
+                    Button("清空搜索历史") {
+                        store.clearKeywords()
                     }
                     if cacheCleared {
                         Text("缓存已清除")
