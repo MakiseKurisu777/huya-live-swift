@@ -1,8 +1,54 @@
+import AVKit
 import SwiftUI
 import UIKit
 
-/// 直播间。播放器使用 AVKit 系统控件；清晰度与弹幕开关在播放器右上角。
-/// 主播未开播时改为展示主播主页与回放。
+/// 强制横屏或恢复竖屏。
+enum OrientationManager {
+    static func force(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        UIViewController.attemptRotationToDeviceOrientation()
+    }
+}
+
+/// 全屏播放器：复用同一个 AVPlayer，播放不中断，并强制横屏。
+private struct FullscreenPlayerView: View {
+    let player: AVPlayer?
+    @ObservedObject var danmaku: HuyaDanmaku
+    @EnvironmentObject private var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black.ignoresSafeArea()
+
+            if let player {
+                PlayerContainer(player: player)
+                    .ignoresSafeArea()
+            }
+
+            if settings.danmakuEnabled {
+                DanmakuOverlayView(danmaku: danmaku)
+            }
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .padding(12)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+            .padding(16)
+        }
+        .onAppear { OrientationManager.force(.landscape) }
+        .onDisappear { OrientationManager.force(.portrait) }
+    }
+}
+
+/// 直播间。播放器使用 AVKit 系统控件；弹幕、画质与全屏放在播放器下方的控制条里，
+/// 不覆盖系统控件。主播未开播时改为展示主播主页与回放。
 struct RoomView: View {
     let room: HuyaRoom
     @EnvironmentObject private var auth: HuyaAuth
@@ -17,6 +63,7 @@ struct RoomView: View {
     @State private var errorMessage: String?
     @State private var popularity: String = ""
     @State private var showSettings = false
+    @State private var showFullscreen = false
     @State private var copied = false
     @State private var pollTask: Task<Void, Never>?
 
@@ -28,8 +75,8 @@ struct RoomView: View {
                         ProfileView(detail: detail)
                     } else {
                         playerSection(height: playerHeight(for: proxy.size))
+                        controlBar
                         anchorSection
-                        danmakuSection
                         recommendSection
                     }
                 }
@@ -56,6 +103,10 @@ struct RoomView: View {
         .sheet(isPresented: $showSettings) {
             settingsSheet
         }
+        .fullScreenCover(isPresented: $showFullscreen) {
+            FullscreenPlayerView(player: player.player, danmaku: danmaku)
+                .environmentObject(settings)
+        }
     }
 
     private func playerHeight(for size: CGSize) -> CGFloat {
@@ -64,43 +115,48 @@ struct RoomView: View {
     }
 
     private func playerSection(height: CGFloat) -> some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack {
             PlayerView(player: player)
                 .frame(height: height)
 
             if settings.danmakuEnabled {
                 DanmakuOverlayView(danmaku: danmaku)
             }
-
-            HStack(spacing: 8) {
-                Button {
-                    settings.danmakuEnabled.toggle()
-                } label: {
-                    Label(
-                        settings.danmakuEnabled ? "弹幕开" : "弹幕关",
-                        systemImage: "text.bubble"
-                    )
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.45), in: Capsule())
-                }
-
-                Button {
-                    showSettings = true
-                } label: {
-                    Label(selectedQuality?.name ?? "画质", systemImage: "slider.horizontal.3")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.45), in: Capsule())
-                }
-            }
-            .padding(10)
         }
         .background(.black)
+    }
+
+    /// 播放器下方的控制条：与系统播放控件分开，避免互相遮挡与手势冲突。
+    private var controlBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                settings.danmakuEnabled.toggle()
+            } label: {
+                Label(settings.danmakuEnabled ? "弹幕开" : "弹幕关", systemImage: "text.bubble")
+                    .font(.footnote.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+
+            Button {
+                showSettings = true
+            } label: {
+                Label(selectedQuality?.name ?? "画质", systemImage: "slider.horizontal.3")
+                    .font(.footnote.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+
+            Spacer(minLength: 0)
+
+            Button {
+                showFullscreen = true
+            } label: {
+                Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .font(.footnote.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private var anchorSection: some View {
@@ -172,7 +228,8 @@ struct RoomView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
     }
 
     private func followButton(_ detail: HuyaRoomDetail) -> some View {
@@ -195,65 +252,6 @@ struct RoomView: View {
                     in: Capsule()
                 )
                 .foregroundStyle(following ? Color.primary : Color.white)
-        }
-    }
-
-    private var filteredMessages: [HuyaDanmakuMessage] {
-        let keywords = settings.danmakuKeywords
-        guard !keywords.isEmpty else { return danmaku.messages }
-        return danmaku.messages.filter { message in
-            guard case .chat = message.kind else { return true }
-            return !keywords.contains { message.content.localizedCaseInsensitiveContains($0) }
-        }
-    }
-
-    private var danmakuSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("弹幕")
-                    .font(.headline)
-                Spacer()
-                Text("\(filteredMessages.count) 条")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if filteredMessages.isEmpty {
-                Text("暂无弹幕")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(filteredMessages.suffix(60)) { message in
-                    danmakuRow(message)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
-    }
-
-    @ViewBuilder
-    private func danmakuRow(_ message: HuyaDanmakuMessage) -> some View {
-        switch message.kind {
-        case .chat:
-            HStack(alignment: .top, spacing: 6) {
-                Text(message.userName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(message.content)
-                    .font(.footnote)
-            }
-        case .gift(let giftName):
-            Text("\(message.userName) 送出 \(giftName)")
-                .font(.footnote)
-                .foregroundStyle(Theme.accent)
-        case .system:
-            Text("系统：\(message.userName)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .popularity:
-            EmptyView()
         }
     }
 
@@ -383,16 +381,23 @@ struct RoomView: View {
             danmaku.start(topSid: loaded.topSid, presenterUid: loaded.presenterUid)
             startPolling(roomId: room.roomId)
 
-            // 其余档位在后台逐个实测，可用才进列表。
-            let verified = await HuyaPlayURL.verifiedQualities(
-                lines: loaded.lines,
-                qualities: loaded.qualities,
-                viewerUid: viewerUid,
-                preferred: resolved.line,
-                lineOrder: order
-            )
-            if !verified.isEmpty {
-                qualities = verified
+            // 画面已经出来，立即收起加载圈；其余档位放到后台实测，不阻塞界面。
+            isLoading = false
+
+            let lines = loaded.lines
+            let allQualities = loaded.qualities
+            let preferred = resolved.line
+            Task {
+                let verified = await HuyaPlayURL.verifiedQualities(
+                    lines: lines,
+                    qualities: allQualities,
+                    viewerUid: viewerUid,
+                    preferred: preferred,
+                    lineOrder: order
+                )
+                if !verified.isEmpty {
+                    qualities = verified
+                }
             }
         } catch {
             errorMessage = error.localizedDescription
