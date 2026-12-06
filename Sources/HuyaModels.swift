@@ -60,6 +60,11 @@ struct HuyaLine: Hashable {
     let streamName: String
     let antiCode: String
     let cdnType: String
+    /// 播放列表后缀，虎牙当前固定为 m3u8。
+    let suffix: String
+    let channelId: Int64
+    let subChannelId: Int64
+    let presenterUid: Int64
 }
 
 struct HuyaRoomDetail {
