@@ -7,7 +7,7 @@ import Foundation
 /// - 用本文件自己的签名（ctype=tars_mobile、t=103、带 uid / uuid）重新签名后，
 ///   AL 与 TX 线路稳定返回合法 m3u8，HS 仍不稳定；
 /// - 签名有效期约 24 小时，不需要频繁刷新。
-/// 因此这里按 AL → TX → HS 的顺序生成候选，逐个校验后取第一个真正可播放的地址。
+/// 因此按线路优先级生成候选，逐个校验后取第一个真正可播放的地址。
 enum HuyaPlayURL {
     struct Resolved {
         let url: URL
@@ -133,9 +133,12 @@ enum HuyaPlayURL {
         return text.hasPrefix("#EXTM3U")
     }
 
-    private static func ordered(_ lines: [HuyaLine]) -> [HuyaLine] {
-        let rank: [String: Int] = ["AL": 0, "TX": 1, "HS": 2]
-        return lines.sorted { (rank[$0.cdnType] ?? 3) < (rank[$1.cdnType] ?? 3) }
+    private static func ordered(_ lines: [HuyaLine], lineOrder: [String]) -> [HuyaLine] {
+        var rank: [String: Int] = [:]
+        for (index, name) in lineOrder.enumerated() {
+            rank[name] = index
+        }
+        return lines.sorted { (rank[$0.cdnType] ?? lineOrder.count) < (rank[$1.cdnType] ?? lineOrder.count) }
     }
 
     /// 选出第一个真正能播放的地址。
@@ -143,9 +146,10 @@ enum HuyaPlayURL {
         lines: [HuyaLine],
         quality: HuyaQuality,
         viewerUid: Int64,
-        preferred: HuyaLine? = nil
+        preferred: HuyaLine? = nil,
+        lineOrder: [String] = ["AL", "TX", "HS"]
     ) async throws -> Resolved {
-        var candidates = ordered(lines)
+        var candidates = ordered(lines, lineOrder: lineOrder)
         if let preferred, let index = candidates.firstIndex(of: preferred) {
             candidates.remove(at: index)
             candidates.insert(preferred, at: 0)
@@ -177,7 +181,8 @@ enum HuyaPlayURL {
         lines: [HuyaLine],
         qualities: [HuyaQuality],
         viewerUid: Int64,
-        preferred: HuyaLine?
+        preferred: HuyaLine?,
+        lineOrder: [String] = ["AL", "TX", "HS"]
     ) async -> [HuyaQuality] {
         var result: [HuyaQuality] = []
         var workingLine = preferred
@@ -186,7 +191,8 @@ enum HuyaPlayURL {
                 lines: lines,
                 quality: quality,
                 viewerUid: viewerUid,
-                preferred: workingLine
+                preferred: workingLine,
+                lineOrder: lineOrder
             ) else {
                 continue
             }
