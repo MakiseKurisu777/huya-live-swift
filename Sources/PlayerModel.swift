@@ -75,21 +75,23 @@ struct PlayerView: View {
     }
 }
 
-/// 弹幕浮层。显示最近若干条聊天弹幕，不拦截手势。
+/// 弹幕浮层。显示最近若干条聊天弹幕，不拦截手势；字号、透明度与条数来自全局设置。
 struct DanmakuOverlayView: View {
     @ObservedObject var danmaku: HuyaDanmaku
+    @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Spacer(minLength: 0)
-            ForEach(danmaku.messages.suffix(6)) { message in
+            ForEach(danmaku.messages.suffix(settings.danmakuMaxCount)) { message in
                 if case .chat = message.kind {
                     Text(message.content)
-                        .font(.footnote)
+                        .font(.system(size: settings.danmakuFontSize))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(.black.opacity(0.4), in: Capsule())
+                        .opacity(settings.danmakuOpacity)
                 }
             }
         }
