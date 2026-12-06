@@ -81,9 +81,35 @@ struct SearchView: View {
             .navigationDestination(for: HuyaRoom.self) { room in
                 RoomView(room: room)
             }
-            .searchable(text: $keyword, prompt: "搜索主播或房间")
+            // 搜索栏固定显示在导航栏，不再需要上划才出现。
+            .searchable(
+                text: $keyword,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "搜索主播或房间"
+            )
             .onSubmit(of: .search) {
                 Task { await search() }
+            }
+            .task(id: keyword) {
+                // 输入停顿后自动搜索，不依赖键盘的搜索键。
+                let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    rooms = []
+                    hasSearched = false
+                    errorMessage = nil
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                await search()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("搜索") {
+                        Task { await search() }
+                    }
+                    .disabled(keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
             .overlay {
                 if isSearching {
