@@ -46,15 +46,25 @@ final class HuyaAuth: ObservableObject {
 
     /// 从 WebView 的 Cookie 存储里提取登录态。
     ///
-    /// 虎牙 UDB 体系的关键字段是 yyuid（用户 id）与 nick / udb_n（昵称）。
+    /// 虎牙前端脚本实际读取的字段是 `yyuid` / `udb_uid`（用户 id）与 `nick` / `username`（昵称）。
     func adopt(cookies: [HTTPCookie]) {
         let relevant = cookies.filter { $0.domain.contains("huya.com") }
         guard !relevant.isEmpty else { return }
+
+        func firstValue(_ names: [String]) -> String {
+            for name in names {
+                if let cookie = relevant.first(where: { $0.name == name }),
+                   !cookie.value.isEmpty,
+                   cookie.value != "0" {
+                    return cookie.value
+                }
+            }
+            return ""
+        }
+
         let header = relevant.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        let uidValue = relevant.first(where: { $0.name == "yyuid" })?.value ?? ""
-        let nickValue = relevant.first(where: { $0.name == "nick" })?.value
-            ?? relevant.first(where: { $0.name == "udb_n" })?.value
-            ?? ""
+        let uidValue = firstValue(["yyuid", "udb_uid"])
+        let nickValue = firstValue(["nick", "username", "udb_n"])
 
         cookie = header
         uid = Int64(uidValue) ?? 0
