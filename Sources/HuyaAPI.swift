@@ -8,6 +8,8 @@ enum HuyaAPI {
     /// 房间页与 WUP 请求使用的 SDK 标识。
     static let sdkUserAgent = "HYSDK(Windows,30000002)_APP(pc_exe&7100004&official)_SDK(trans&2.40.0.6448)"
     static let browserUserAgent = "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36 Edg/117.0.0.0"
+    /// 登录必须用桌面 UA：虎牙移动端页面不含任何登录入口。
+    static let desktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
     static let topCategories: [HuyaCategory] = [
         HuyaCategory(id: "1", name: "网游"),
@@ -28,10 +30,6 @@ enum HuyaAPI {
         ["User-Agent": browserUserAgent, "Origin": base, "Referer": base + "/"]
     }
 
-    private static func sdkHeaders() -> [String: String] {
-        ["User-Agent": sdkUserAgent, "Origin": base, "Referer": base]
-    }
-
     private static func get(_ urlString: String, headers: [String: String]) async throws -> Data {
         guard let url = URL(string: urlString) else { throw HuyaError.invalidURL }
         var request = URLRequest(url: url)
@@ -44,6 +42,18 @@ enum HuyaAPI {
             throw HuyaError.badStatus
         }
         return data
+    }
+
+    /// 虎牙大量封面与播放地址仍然是 http，iOS 的 ATS 会直接拦截。
+    /// 实测把同一地址换成 https 后同样返回 200，因此统一升级协议。
+    static func httpsURL(_ raw: String) -> String {
+        if raw.hasPrefix("http://") {
+            return "https://" + raw.dropFirst("http://".count)
+        }
+        if raw.hasPrefix("//") {
+            return "https:" + raw
+        }
+        return raw
     }
 
     // MARK: - 分区
@@ -98,16 +108,13 @@ enum HuyaAPI {
 
     private static func parseListRoom(_ item: JSONValue) -> HuyaRoom? {
         guard let roomId = item["profileRoom"]?.nonEmpty else { return nil }
-        var cover = item["screenshot"]?.stringValue ?? ""
-        if !cover.contains("?") {
-            cover += "?x-oss-process=style/w338_h190&"
-        }
+        let cover = httpsURL(item["screenshot"]?.stringValue ?? "")
         let title = item["introduction"]?.nonEmpty ?? item["roomName"]?.nonEmpty ?? ""
         return HuyaRoom(
             roomId: roomId,
             title: title,
             nick: item["nick"]?.stringValue ?? "",
-            avatar: item["avatar180"]?.stringValue ?? "",
+            avatar: httpsURL(item["avatar180"]?.stringValue ?? ""),
             cover: cover,
             areaName: item["gameFullName"]?.stringValue ?? "",
             popularity: item["totalCount"]?.stringValue ?? "",
@@ -118,6 +125,8 @@ enum HuyaAPI {
     // MARK: - 搜索
 
     /// 搜索当前开播的房间。虎牙搜索只返回正在直播的结果。
+    ///
+    /// `response.3` 是带封面的直播房间；为空时回退到 `response.1`（主播维度结果，无封面）。
     static func search(keyword: String, page: Int, pageSize: Int = 30) async throws -> [HuyaRoom] {
         let size = min(max(pageSize, 1), 50)
         let url = makeURL("https://search.cdn.huya.com/", [
@@ -133,24 +142,46 @@ enum HuyaAPI {
         ])
         let data = try await get(url, headers: ["User-Agent": browserUserAgent])
         let root = try JSONValue.parse(data)
-        return root["response"]?["3"]?["docs"]?.array.compactMap { item -> HuyaRoom? in
-            guard let roomId = item["room_id"]?.nonEmpty else { return nil }
-            var cover = item["game_screenshot"]?.stringValue ?? ""
-            if !cover.contains("?") {
-                cover += "?x-oss-process=style/w338_h190&"
-            }
-            let title = item["game_introduction"]?.nonEmpty ?? item["game_roomName"]?.nonEmpty ?? ""
-            return HuyaRoom(
-                roomId: roomId,
-                title: title,
-                nick: item["game_nick"]?.stringValue ?? "",
-                avatar: item["game_imgUrl"]?.stringValue ?? "",
-                cover: cover,
-                areaName: item["gameName"]?.stringValue ?? "",
-                popularity: item["game_total_count"]?.stringValue ?? "",
-                isPaid: parsePaid(item["isRoomPay"])
+        let response = root["response"]
+
+        var result: [HuyaRoom] = []
+        var seen = Set<String>()
+
+        for item in response?["3"]?["docs"]?.array ?? [] {
+            guard let roomId = item["room_id"]?.nonEmpty, seen.insert(roomId).inserted else { continue }
+            result.append(
+                HuyaRoom(
+                    roomId: roomId,
+                    title: item["game_introduction"]?.nonEmpty ?? item["game_roomName"]?.nonEmpty ?? "",
+                    nick: item["game_nick"]?.stringValue ?? "",
+                    avatar: httpsURL(item["game_imgUrl"]?.stringValue ?? ""),
+                    cover: httpsURL(item["game_screenshot"]?.stringValue ?? ""),
+                    areaName: item["gameName"]?.stringValue ?? "",
+                    popularity: item["game_total_count"]?.stringValue ?? "",
+                    isPaid: parsePaid(item["isRoomPay"])
+                )
             )
-        } ?? []
+        }
+
+        if result.isEmpty {
+            for item in response?["1"]?["docs"]?.array ?? [] {
+                guard let roomId = item["room_id"]?.nonEmpty, seen.insert(roomId).inserted else { continue }
+                result.append(
+                    HuyaRoom(
+                        roomId: roomId,
+                        title: item["live_intro"]?.nonEmpty ?? "",
+                        nick: item["game_nick"]?.stringValue ?? "",
+                        avatar: httpsURL(item["game_avatarUrl180"]?.stringValue ?? ""),
+                        cover: "",
+                        areaName: item["game_name"]?.stringValue ?? "",
+                        popularity: "",
+                        isPaid: false
+                    )
+                )
+            }
+        }
+
+        return result
     }
 
     private static func parsePaid(_ value: JSONValue?) -> Bool {
@@ -167,87 +198,123 @@ enum HuyaAPI {
 
     // MARK: - 房间详情
 
-    private static func firstCapture(_ text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: range), match.numberOfRanges > 1 else {
-            return nil
-        }
-        guard let captured = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[captured])
-    }
-
-    /// 房间详情。播放线路与画质来自页面内嵌的 `stream` 对象。
+    /// 房间详情。
+    ///
+    /// 虎牙房间页已改版：直播数据不再放在 `TT_ROOM_DATA` / `stream` 里，
+    /// 而是内嵌在 `window.HNF_GLOBAL_INIT` 中，结构为
+    /// `roomInfo.tLiveInfo`（房间信息）与 `tLiveInfo.tLiveStreamInfo`（线路与画质）。
+    /// 房间页必须用浏览器 UA 请求，SDK UA 只会拿到不含数据的空壳页。
     static func roomDetail(roomId: String) async throws -> HuyaRoomDetail {
-        let data = try await get("\(base)/\(roomId)", headers: sdkHeaders())
-        guard let html = String(data: data, encoding: .utf8) else { throw HuyaError.parseFailed }
-
-        guard let roomRaw = firstCapture(html, pattern: #"var\s+TT_ROOM_DATA\s*=\s*(\{[^\n]*\})"#),
-              let streamRaw = firstCapture(html, pattern: #"stream:\s*(\{[\s\S]*?\n\s*\})"#),
-              let roomData = try? JSONValue.parse(Data(roomRaw.utf8)),
-              let stream = try? JSONValue.parse(Data(streamRaw.utf8))
+        let data = try await get("\(base)/\(roomId)", headers: browserHeaders())
+        guard let html = String(data: data, encoding: .utf8),
+              let raw = globalInitJSON(in: html),
+              let root = try? JSONValue.parse(Data(raw.utf8))
         else {
             throw HuyaError.parseFailed
         }
 
-        let streamData = stream["data"]?[0]
-        let liveInfo = streamData?["gameLiveInfo"]
-        let streamInfoList = streamData?["gameStreamInfoList"]?.array ?? []
-        let multiStream = stream["vMultiStreamInfo"]?.array ?? []
-
-        let state = roomData["state"]?.stringValue ?? ""
-        let isReplay = parsePaid(roomData["isReplay"])
-        let isLiving = state == "ON" && !isReplay
-
-        var topSid: Int64 = 0
-        var subSid: Int64 = 0
-        var lines: [HuyaLine] = []
-
-        if isLiving, let first = streamInfoList.first {
-            topSid = first["lChannelId"]?.intValue ?? 0
-            subSid = first["lSubChannelId"]?.intValue ?? 0
-            for item in streamInfoList {
-                guard let hlsBase = item["sHlsUrl"]?.nonEmpty else { continue }
-                lines.append(
-                    HuyaLine(
-                        cdnBase: hlsBase,
-                        streamName: item["sStreamName"]?.stringValue ?? "",
-                        antiCode: item["sHlsAntiCode"]?.stringValue ?? "",
-                        cdnType: item["sCdnType"]?.stringValue ?? ""
-                    )
-                )
-            }
+        let roomInfo = root["roomInfo"]
+        guard let live = roomInfo?["tLiveInfo"], live["sNick"] != nil else {
+            throw HuyaError.notLiving
         }
 
-        var qualities: [HuyaQuality] = multiStream.compactMap { item in
+        let streamInfo = live["tLiveStreamInfo"]
+        let entries = streamInfo?["vStreamInfo"]?["value"]?.array ?? []
+        guard !entries.isEmpty else { throw HuyaError.notLiving }
+
+        var lines: [HuyaLine] = []
+        for item in entries {
+            guard let hlsBase = item["sHlsUrl"]?.nonEmpty else { continue }
+            lines.append(
+                HuyaLine(
+                    cdnBase: httpsURL(hlsBase),
+                    streamName: item["sStreamName"]?.stringValue ?? "",
+                    antiCode: item["sHlsAntiCode"]?.stringValue ?? "",
+                    cdnType: item["sCdnType"]?.stringValue ?? "",
+                    suffix: item["sHlsUrlSuffix"]?.nonEmpty ?? "m3u8",
+                    channelId: item["lChannelId"]?.intValue ?? 0,
+                    subChannelId: item["lSubChannelId"]?.intValue ?? 0,
+                    presenterUid: item["lPresenterUid"]?.intValue ?? 0
+                )
+            )
+        }
+        guard !lines.isEmpty else { throw HuyaError.noPlayback }
+
+        var qualities: [HuyaQuality] = []
+        var seenBitRates = Set<Int>()
+        for item in streamInfo?["vBitRateInfo"]?["value"]?.array ?? [] {
             let name = item["sDisplayName"]?.stringValue ?? ""
-            if name.contains("HDR") { return nil }
-            return HuyaQuality(bitRate: Int(item["iBitRate"]?.intValue ?? 0), name: name)
+            guard !name.isEmpty else { continue }
+            let bitRate = Int(item["iBitRate"]?.intValue ?? 0)
+            guard seenBitRates.insert(bitRate).inserted else { continue }
+            qualities.append(HuyaQuality(bitRate: bitRate, name: name))
         }
         if qualities.isEmpty {
             qualities = [HuyaQuality(bitRate: 0, name: "原画")]
         }
 
+        let primary = lines[0]
         let room = HuyaRoom(
             roomId: roomId,
-            title: liveInfo?["introduction"]?.stringValue ?? "",
-            nick: liveInfo?["nick"]?.stringValue ?? "",
-            avatar: liveInfo?["avatar180"]?.stringValue ?? "",
-            cover: liveInfo?["screenshot"]?.stringValue ?? "",
-            areaName: liveInfo?["gameFullName"]?.stringValue ?? "",
-            popularity: liveInfo?["totalCount"]?.nonEmpty ?? liveInfo?["userCount"]?.stringValue ?? "",
-            isPaid: parsePaid(roomData["isPayRoom"])
+            title: live["sIntroduction"]?.nonEmpty ?? live["sRoomName"]?.nonEmpty ?? "",
+            nick: live["sNick"]?.stringValue ?? "",
+            avatar: httpsURL(live["sAvatar180"]?.stringValue ?? ""),
+            cover: httpsURL(live["sScreenshot"]?.stringValue ?? ""),
+            areaName: live["sGameFullName"]?.stringValue ?? "",
+            popularity: live["lTotalCount"]?.nonEmpty ?? live["lUserCount"]?.stringValue ?? "",
+            isPaid: parsePaid(live["iIsRoomPay"])
         )
+
+        let presenterUid = primary.presenterUid > 0
+            ? primary.presenterUid
+            : (live["lUid"]?.intValue ?? 0)
 
         return HuyaRoomDetail(
             room: room,
             lines: lines,
             qualities: qualities,
-            topSid: topSid,
-            subSid: subSid,
-            presenterUid: liveInfo?["uid"]?.intValue ?? 0,
-            isLiving: isLiving
+            topSid: primary.channelId,
+            subSid: primary.subChannelId,
+            presenterUid: presenterUid,
+            isLiving: true
         )
+    }
+
+    /// 从页面里取出 `HNF_GLOBAL_INIT` 后面那个完整的 JSON 对象。
+    private static func globalInitJSON(in html: String) -> String? {
+        guard let marker = html.range(of: "HNF_GLOBAL_INIT"),
+              let start = html[marker.upperBound...].firstIndex(of: "{")
+        else {
+            return nil
+        }
+
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = start
+        while index < html.endIndex {
+            let character = html[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+            } else if character == "\"" {
+                inString = true
+            } else if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(html[start...index])
+                }
+            }
+            index = html.index(after: index)
+        }
+        return nil
     }
 
     // MARK: - 匿名身份
