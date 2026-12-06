@@ -4,7 +4,9 @@ import WebKit
 /// 设置页。
 struct SettingsView: View {
     @EnvironmentObject private var auth: HuyaAuth
+    @EnvironmentObject private var settings: AppSettings
     @State private var showLogin = false
+    @State private var cacheCleared = false
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
@@ -15,10 +17,8 @@ struct SettingsView: View {
             List {
                 Section {
                     if auth.isLoggedIn {
-                        LabeledContent(
-                            "虎牙账号",
-                            value: auth.nickname.isEmpty ? "已登录" : auth.nickname
-                        )
+                        LabeledContent("昵称", value: auth.nickname.isEmpty ? "已登录" : auth.nickname)
+                        LabeledContent("UID", value: "\(auth.uid)")
                         Button("退出登录", role: .destructive) {
                             auth.signOut()
                         }
@@ -41,12 +41,46 @@ struct SettingsView: View {
                     Text("登录通过虎牙官方网页完成，账号信息只保存在本机。")
                 }
 
-                Section {
-                    LabeledContent("播放线路", value: "虎牙官方直播流")
-                    LabeledContent("弹幕", value: "实时弹幕")
+                Section("播放") {
+                    Picker("默认清晰度", selection: $settings.qualityStrategy) {
+                        ForEach(AppSettings.QualityStrategy.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    Picker("优先线路", selection: $settings.linePreference) {
+                        ForEach(AppSettings.LinePreference.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    Toggle("播放失败自动重试", isOn: $settings.autoRetry)
+                }
+
+                Section("弹幕") {
+                    Toggle("默认显示弹幕", isOn: $settings.danmakuEnabled)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("字号 \(Int(settings.danmakuFontSize))")
+                            .font(.subheadline)
+                        Slider(value: $settings.danmakuFontSize, in: 12...24, step: 1)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("不透明度 \(Int(settings.danmakuOpacity * 100))%")
+                            .font(.subheadline)
+                        Slider(value: $settings.danmakuOpacity, in: 0.3...1, step: 0.05)
+                    }
+                    Stepper("最多显示 \(settings.danmakuMaxCount) 条", value: $settings.danmakuMaxCount, in: 1...20)
+                }
+
+                Section("通用") {
+                    Button("清除封面缓存") {
+                        URLCache.shared.removeAllCachedResponses()
+                        cacheCleared = true
+                    }
+                    if cacheCleared {
+                        Text("缓存已清除")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     LabeledContent("版本", value: version)
-                } header: {
-                    Text("关于")
                 }
             }
             .navigationTitle("设置")
