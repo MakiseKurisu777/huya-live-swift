@@ -8,11 +8,13 @@ enum Theme {
 @main
 struct HuyaLiveApp: App {
     @StateObject private var auth = HuyaAuth()
+    @StateObject private var settings = AppSettings()
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(auth)
+                .environmentObject(settings)
                 .tint(Theme.accent)
         }
     }
@@ -20,6 +22,7 @@ struct HuyaLiveApp: App {
 
 struct RootView: View {
     @EnvironmentObject private var auth: HuyaAuth
+    @EnvironmentObject private var settings: AppSettings
     @State private var selection = 0
 
     var body: some View {
@@ -40,22 +43,48 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(3)
         }
-        .onAppear { auth.restore() }
+        .onAppear {
+            auth.restore()
+            settings.restore()
+        }
+        // 任何设置变化都立即落盘。
+        .onChange(of: settings.qualityStrategy) { _, _ in settings.save() }
+        .onChange(of: settings.linePreference) { _, _ in settings.save() }
+        .onChange(of: settings.autoRetry) { _, _ in settings.save() }
+        .onChange(of: settings.danmakuEnabled) { _, _ in settings.save() }
+        .onChange(of: settings.danmakuFontSize) { _, _ in settings.save() }
+        .onChange(of: settings.danmakuOpacity) { _, _ in settings.save() }
+        .onChange(of: settings.danmakuMaxCount) { _, _ in settings.save() }
+        .onChange(of: settings.lastQualityBitRate) { _, _ in settings.save() }
+        .onChange(of: settings.pinnedAreas) { _, _ in settings.save() }
+        .onChange(of: settings.pinnedInitialized) { _, _ in settings.save() }
     }
 }
 
 /// 房间卡片。封面固定 16:9，标题与主播名各占一行。
+/// 没有封面的结果（例如未开播的主播）改用头像占位。
 struct RoomCardView: View {
     let room: HuyaRoom
 
+    private var imageURL: URL? {
+        let raw = room.cover.isEmpty ? room.avatar : room.cover
+        return raw.isEmpty ? nil : URL(string: raw)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncImage(url: URL(string: room.cover)) { phase in
+            AsyncImage(url: imageURL) { phase in
                 switch phase {
                 case .success(let image):
                     image.resizable().aspectRatio(contentMode: .fill)
                 default:
-                    Rectangle().fill(.quaternary)
+                    Rectangle()
+                        .fill(.quaternary)
+                        .overlay {
+                            Image(systemName: room.cover.isEmpty ? "person.crop.square" : "photo")
+                                .font(.title3)
+                                .foregroundStyle(.tertiary)
+                        }
                 }
             }
             .frame(maxWidth: .infinity)
