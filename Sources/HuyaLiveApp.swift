@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 enum Theme {
@@ -9,12 +10,24 @@ enum Theme {
 struct HuyaLiveApp: App {
     @StateObject private var auth = HuyaAuth()
     @StateObject private var settings = AppSettings()
+    @StateObject private var store = LocalStore()
+
+    init() {
+        // 允许后台继续播放（配合画中画）。
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            // 音频会话失败不影响前台播放。
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(auth)
                 .environmentObject(settings)
+                .environmentObject(store)
                 .tint(Theme.accent)
         }
     }
@@ -23,6 +36,7 @@ struct HuyaLiveApp: App {
 struct RootView: View {
     @EnvironmentObject private var auth: HuyaAuth
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var store: LocalStore
     @State private var selection = 0
 
     var body: some View {
@@ -39,13 +53,18 @@ struct RootView: View {
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
                 .tag(2)
 
+            MineView()
+                .tabItem { Label("我的", systemImage: "person.crop.circle") }
+                .tag(3)
+
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(3)
+                .tag(4)
         }
         .onAppear {
             auth.restore()
             settings.restore()
+            store.restore()
         }
         // 任何设置变化都立即落盘。
         .onChange(of: settings.qualityStrategy) { _, _ in settings.save() }
@@ -55,6 +74,7 @@ struct RootView: View {
         .onChange(of: settings.danmakuFontSize) { _, _ in settings.save() }
         .onChange(of: settings.danmakuOpacity) { _, _ in settings.save() }
         .onChange(of: settings.danmakuMaxCount) { _, _ in settings.save() }
+        .onChange(of: settings.danmakuKeywordsText) { _, _ in settings.save() }
         .onChange(of: settings.lastQualityBitRate) { _, _ in settings.save() }
         .onChange(of: settings.pinnedAreas) { _, _ in settings.save() }
         .onChange(of: settings.pinnedInitialized) { _, _ in settings.save() }
