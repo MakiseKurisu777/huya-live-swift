@@ -6,10 +6,14 @@ struct SettingsView: View {
     @EnvironmentObject private var auth: HuyaAuth
     @State private var showLogin = false
 
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section("账号") {
+                Section {
                     if auth.isLoggedIn {
                         LabeledContent(
                             "虎牙账号",
@@ -31,11 +35,18 @@ struct SettingsView: View {
                             }
                         }
                     }
+                } header: {
+                    Text("账号")
+                } footer: {
+                    Text("登录通过虎牙官方网页完成，账号信息只保存在本机。")
                 }
 
-                Section("关于") {
-                    LabeledContent("播放协议", value: "HLS")
-                    LabeledContent("弹幕", value: "WebSocket")
+                Section {
+                    LabeledContent("播放线路", value: "虎牙官方直播流")
+                    LabeledContent("弹幕", value: "实时弹幕")
+                    LabeledContent("版本", value: version)
+                } header: {
+                    Text("关于")
                 }
             }
             .navigationTitle("设置")
@@ -54,11 +65,21 @@ struct LoginView: View {
 
     var body: some View {
         NavigationStack {
-            HuyaLoginWebView(
-                onCookie: { cookies in auth.adopt(cookies: cookies) },
-                onFinish: { dismiss() },
-                isLoading: $isLoading
-            )
+            VStack(spacing: 0) {
+                Text("在下方页面点击「登录」并完成验证，登录成功后会自动关闭。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground))
+
+                HuyaLoginWebView(
+                    onCookie: { cookies in auth.adopt(cookies: cookies) },
+                    onFinish: { dismiss() },
+                    isLoading: $isLoading
+                )
+            }
             .navigationTitle("登录虎牙")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -90,7 +111,10 @@ struct HuyaLoginWebView: UIViewRepresentable {
         configuration.websiteDataStore = .default()
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
+        // 虎牙移动端页面里没有任何登录入口，必须用桌面 UA 才会渲染出「登录」按钮。
+        webView.customUserAgent = HuyaAPI.desktopUserAgent
         if let url = URL(string: "https://www.huya.com/") {
             webView.load(URLRequest(url: url))
         }
@@ -99,7 +123,7 @@ struct HuyaLoginWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {}
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let onCookie: ([HTTPCookie]) -> Void
         private let onFinish: () -> Void
         private let isLoading: Binding<Bool>
@@ -123,14 +147,36 @@ struct HuyaLoginWebView: UIViewRepresentable {
             isLoading.wrappedValue = false
         }
 
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            isLoading.wrappedValue = false
+        }
+
+        /// 登录流程如果尝试开新窗口，就在当前 WebView 里继续，避免被系统丢弃。
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
+
         private func readCookies() {
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
                 let relevant = cookies.filter { $0.domain.contains("huya.com") }
                 guard !relevant.isEmpty else { return }
-                let hasUid = relevant.contains { cookie in
-                    cookie.name == "yyuid" && !cookie.value.isEmpty && cookie.value != "0"
+                let hasIdentity = relevant.contains { cookie in
+                    guard cookie.name == "yyuid" || cookie.name == "udb_uid" else { return false }
+                    return !cookie.value.isEmpty && cookie.value != "0"
                 }
-                guard hasUid else { return }
+                guard hasIdentity else { return }
                 self?.onCookie(relevant)
                 DispatchQueue.main.async {
                     self?.onFinish()
