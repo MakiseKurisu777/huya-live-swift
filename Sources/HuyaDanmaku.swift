@@ -7,7 +7,6 @@ final class HuyaDanmaku: ObservableObject {
     @Published private(set) var messages: [HuyaDanmakuMessage] = []
     @Published private(set) var popularity: Int64?
     @Published private(set) var isConnected = false
-    @Published private(set) var streamEnded = false
 
     private var socket: URLSessionWebSocketTask?
     private var session: URLSession?
@@ -23,7 +22,6 @@ final class HuyaDanmaku: ObservableObject {
         stop()
         guard topSid > 0 else { return }
         self.presenterUid = presenterUid
-        streamEnded = false
         messages.removeAll()
         popularity = nil
 
@@ -70,7 +68,6 @@ final class HuyaDanmaku: ObservableObject {
             self?.isConnected = true
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
-                guard !Task.isCancelled else { return }
                 try? await socket.send(.data(heartbeat))
             }
         }
@@ -89,14 +86,9 @@ final class HuyaDanmaku: ObservableObject {
     }
 
     private func consume(_ data: Data) {
-        if HuyaDanmakuPacket.isStreamEnded(data, presenterUid: presenterUid) {
-            streamEnded = true
-            stop()
-            return
-        }
         for message in HuyaDanmakuPacket.decode(data) {
             switch message.kind {
-            case .chat:
+            case .chat, .gift, .system:
                 messages.append(message)
                 if messages.count > maxMessages {
                     messages.removeFirst(messages.count - maxMessages)
