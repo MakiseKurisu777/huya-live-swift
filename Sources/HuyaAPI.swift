@@ -283,6 +283,32 @@ enum HuyaAPI {
             replay = HuyaReplay(url: httpsURL(url))
         }
 
+        let notice = root["welcomeText"]?.stringValue ?? ""
+
+        var recommends: [HuyaRoom] = []
+        var seenRooms = Set<String>()
+        for tag in root["roomRecommendLiveList"]?.array ?? [] {
+            for item in tag["vList"]?["value"]?.array ?? [] {
+                guard let roomId = item["profileRoom"]?.nonEmpty ?? item["roomId"]?.nonEmpty,
+                      seenRooms.insert(roomId).inserted
+                else {
+                    continue
+                }
+                recommends.append(
+                    HuyaRoom(
+                        roomId: roomId,
+                        title: item["introduction"]?.nonEmpty ?? item["roomName"]?.nonEmpty ?? "",
+                        nick: item["nick"]?.stringValue ?? "",
+                        avatar: httpsURL(item["avatar180"]?.stringValue ?? ""),
+                        cover: httpsURL(item["screenshot"]?.stringValue ?? ""),
+                        areaName: item["gameFullName"]?.stringValue ?? "",
+                        popularity: item["totalCount"]?.stringValue ?? "",
+                        isPaid: false
+                    )
+                )
+            }
+        }
+
         let primary = lines.first
         let linePresenter = primary?.presenterUid ?? 0
         let presenterUid = linePresenter > 0 ? linePresenter : (live?["lUid"]?.intValue ?? 0)
@@ -296,7 +322,9 @@ enum HuyaAPI {
             presenterUid: presenterUid,
             isLiving: isLiving,
             profile: profile,
-            replay: replay
+            replay: replay,
+            notice: notice,
+            recommends: recommends
         )
     }
 
