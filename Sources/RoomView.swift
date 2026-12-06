@@ -7,6 +7,7 @@ struct RoomView: View {
     @StateObject private var player = PlayerModel()
     @StateObject private var danmaku = HuyaDanmaku()
     @State private var detail: HuyaRoomDetail?
+    @State private var qualities: [HuyaQuality] = []
     @State private var selectedQuality: HuyaQuality?
     @State private var showDanmaku = true
     @State private var isLoading = true
@@ -42,9 +43,9 @@ struct RoomView: View {
                             }
                         }
 
-                        if let detail, detail.qualities.count > 1 {
-                            Picker("画质", selection: qualityBinding(detail)) {
-                                ForEach(detail.qualities) { quality in
+                        if qualities.count > 1 {
+                            Picker("画质", selection: qualityBinding) {
+                                ForEach(qualities) { quality in
                                     Text(quality.name).tag(quality.id)
                                 }
                             }
@@ -84,11 +85,11 @@ struct RoomView: View {
         return max(180, min(byWidth, size.height * 0.5))
     }
 
-    private func qualityBinding(_ detail: HuyaRoomDetail) -> Binding<Int> {
+    private var qualityBinding: Binding<Int> {
         Binding(
-            get: { selectedQuality?.id ?? detail.qualities[0].id },
+            get: { selectedQuality?.id ?? qualities.first?.id ?? 0 },
             set: { newValue in
-                guard let quality = detail.qualities.first(where: { $0.id == newValue }) else { return }
+                guard let quality = qualities.first(where: { $0.id == newValue }) else { return }
                 selectedQuality = quality
                 Task { await applyQuality(quality) }
             }
@@ -102,13 +103,36 @@ struct RoomView: View {
         await auth.ensureAnonymousIdentity()
         do {
             let loaded = try await HuyaAPI.roomDetail(roomId: room.roomId)
-            guard loaded.isLiving else { throw HuyaError.notLiving }
-            guard !loaded.lines.isEmpty else { throw HuyaError.noPlayback }
             detail = loaded
             popularity = loaded.room.popularity
-            let quality = loaded.qualities.first ?? HuyaQuality(bitRate: 0, name: "原画")
-            selectedQuality = quality
-            try await startPlayback(line: loaded.lines[0], quality: quality)
+
+            let viewerUid = auth.viewerUid
+            let first = loaded.qualities.first ?? HuyaQuality(bitRate: 0, name: "原画")
+            let resolved = try await HuyaPlayURL.resolve(
+                lines: loaded.lines,
+                quality: first,
+                viewerUid: viewerUid
+            )
+            let verified = await HuyaPlayURL.verifiedQualities(
+                lines: loaded.lines,
+                qualities: loaded.qualities,
+                viewerUid: viewerUid,
+                preferred: resolved.line
+            )
+            qualities = verified.isEmpty ? [first] : verified
+            selectedQuality = qualities.first
+
+            player.retryHandler = {
+                guard let again = try? await HuyaPlayURL.resolve(
+                    lines: loaded.lines,
+                    quality: first,
+                    viewerUid: viewerUid
+                ) else {
+                    return nil
+                }
+                return again.url
+            }
+            player.play(resolved.url)
             danmaku.start(topSid: loaded.topSid, presenterUid: loaded.presenterUid)
         } catch {
             errorMessage = error.localizedDescription
@@ -116,28 +140,27 @@ struct RoomView: View {
     }
 
     private func applyQuality(_ quality: HuyaQuality) async {
-        guard let detail, let line = detail.lines.first else { return }
+        guard let detail else { return }
+        let viewerUid = auth.viewerUid
         do {
-            try await startPlayback(line: line, quality: quality)
+            let resolved = try await HuyaPlayURL.resolve(
+                lines: detail.lines,
+                quality: quality,
+                viewerUid: viewerUid
+            )
+            player.retryHandler = {
+                guard let again = try? await HuyaPlayURL.resolve(
+                    lines: detail.lines,
+                    quality: quality,
+                    viewerUid: viewerUid
+                ) else {
+                    return nil
+                }
+                return again.url
+            }
+            player.play(resolved.url)
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    private func startPlayback(line: HuyaLine, quality: HuyaQuality) async throws {
-        let lease = try HuyaPlayURL.hlsURL(line: line, quality: quality, viewerUid: auth.viewerUid)
-        player.play(lease.url)
-        // 签名有效期约五分钟，到期前重新拉取房间详情并换新地址。
-        let roomId = room.roomId
-        let viewerUid = auth.viewerUid
-        player.scheduleRefresh(at: lease.refreshAt) {
-            guard let refreshed = try? await HuyaAPI.roomDetail(roomId: roomId),
-                  let newLine = refreshed.lines.first,
-                  let newLease = try? HuyaPlayURL.hlsURL(line: newLine, quality: quality, viewerUid: viewerUid)
-            else {
-                return nil
-            }
-            return newLease.url
         }
     }
 }
