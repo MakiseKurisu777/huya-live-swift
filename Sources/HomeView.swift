@@ -1,9 +1,12 @@
 import SwiftUI
 
-/// 全站推荐。
+/// 全站推荐。支持下拉刷新与滚动到底自动加载下一页。
 struct HomeView: View {
     @State private var rooms: [HuyaRoom] = []
+    @State private var page = 1
     @State private var isLoading = false
+    @State private var isLoadingMore = false
+    @State private var hasMore = true
     @State private var errorMessage: String?
 
     private let columns = [GridItem(.adaptive(minimum: 168), spacing: 12)]
@@ -17,6 +20,17 @@ struct HomeView: View {
                             RoomCardView(room: room)
                         }
                         .buttonStyle(.plain)
+                        .onAppear {
+                            if room.id == rooms.last?.id {
+                                Task { await loadMore() }
+                            }
+                        }
+                    }
+
+                    if isLoadingMore {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -44,9 +58,31 @@ struct HomeView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            rooms = try await HuyaAPI.rooms(gameId: nil, page: 1)
+            let result = try await HuyaAPI.rooms(gameId: nil, page: 1)
+            rooms = result
+            page = 1
+            hasMore = !result.isEmpty
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadMore() async {
+        guard hasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let next = try await HuyaAPI.rooms(gameId: nil, page: page + 1)
+            if next.isEmpty {
+                hasMore = false
+                return
+            }
+            var seen = Set(rooms.map(\.roomId))
+            let appended = next.filter { seen.insert($0.roomId).inserted }
+            rooms.append(contentsOf: appended)
+            page += 1
+        } catch {
+            hasMore = false
         }
     }
 }
