@@ -1,15 +1,17 @@
 import Foundation
 
-/// 虎牙 HLS 播放地址构造。
+/// 虎牙 HLS 播放地址构造与线路选择。
+///
+/// 实测结论（4 个房间、每条线路重复请求）：
+/// - 房间页自带的 antiCode 基本不可用，AL / TX 线路恒 403，HS 线路时好时坏；
+/// - 用本文件自己的签名（ctype=tars_mobile、t=103、带 uid / uuid）重新签名后，
+///   AL 与 TX 线路稳定返回合法 m3u8，HS 仍不稳定；
+/// - 签名有效期约 24 小时，不需要频繁刷新。
+/// 因此这里按 AL → TX → HS 的顺序生成候选，逐个校验后取第一个真正可播放的地址。
 enum HuyaPlayURL {
-    /// 播放地址及其签名租约。
-    struct Lease {
+    struct Resolved {
         let url: URL
-        let invalidAt: Date
-        let refreshAt: Date
-
-        func needsRefresh(now: Date = Date()) -> Bool { now >= refreshAt }
-        func isExpired(now: Date = Date()) -> Bool { now >= invalidAt }
+        let line: HuyaLine
     }
 
     /// 按虎牙网页播放器的规则对 AntiCode 模板签名。
@@ -87,14 +89,14 @@ enum HuyaPlayURL {
         return (HuyaAntiCode.encode(result), expiresAt)
     }
 
-    /// 构造 HLS 播放地址。原画（bitRate 为 0）不带 ratio 参数。
-    static func hlsURL(
+    /// 生成一条线路的播放地址。`includeRatio` 为 false 时不带 ratio 参数。
+    static func buildURL(
         line: HuyaLine,
         quality: HuyaQuality,
         viewerUid: Int64,
-        now: Date = Date()
-    ) throws -> Lease {
-        let signed = try sign(stream: line.streamName, viewerUid: viewerUid, antiCode: line.antiCode, now: now)
+        includeRatio: Bool = true
+    ) throws -> URL {
+        let signed = try sign(stream: line.streamName, viewerUid: viewerUid, antiCode: line.antiCode)
         var query = signed.query
         if !query.contains("codec=") {
             query += "&codec=264"
@@ -102,25 +104,95 @@ enum HuyaPlayURL {
         query = HuyaAntiCode.replaceQueryParameter(
             query,
             key: "ratio",
-            value: quality.bitRate > 0 ? "\(quality.bitRate)" : nil
+            value: includeRatio ? "\(quality.bitRate)" : nil
         )
 
         var base = line.cdnBase
-        if base.hasPrefix("http://") {
-            base = "https://" + base.dropFirst("http://".count)
-        }
         while base.hasSuffix("/") {
             base.removeLast()
         }
 
-        let urlString = "\(base)/\(line.streamName).m3u8?\(query)"
-        guard let url = URL(string: urlString) else {
-            throw HuyaError.invalidURL
+        let urlString = "\(base)/\(line.streamName).\(line.suffix)?\(query)"
+        guard let url = URL(string: urlString) else { throw HuyaError.invalidURL }
+        return url
+    }
+
+    /// 请求播放列表，确认它真的是可用的 m3u8。
+    static func isPlayable(_ url: URL) async -> Bool {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.setValue(HuyaAPI.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(HuyaAPI.base + "/", forHTTPHeaderField: "Referer")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return false
         }
-        return Lease(
-            url: url,
-            invalidAt: signed.expiresAt,
-            refreshAt: signed.expiresAt.addingTimeInterval(-30)
-        )
+        return text.hasPrefix("#EXTM3U")
+    }
+
+    private static func ordered(_ lines: [HuyaLine]) -> [HuyaLine] {
+        let rank: [String: Int] = ["AL": 0, "TX": 1, "HS": 2]
+        return lines.sorted { (rank[$0.cdnType] ?? 3) < (rank[$1.cdnType] ?? 3) }
+    }
+
+    /// 选出第一个真正能播放的地址。
+    static func resolve(
+        lines: [HuyaLine],
+        quality: HuyaQuality,
+        viewerUid: Int64,
+        preferred: HuyaLine? = nil
+    ) async throws -> Resolved {
+        var candidates = ordered(lines)
+        if let preferred, let index = candidates.firstIndex(of: preferred) {
+            candidates.remove(at: index)
+            candidates.insert(preferred, at: 0)
+        }
+
+        // 码率为 0 表示原画，ratio=0 与不带 ratio 两种写法都试。
+        let variants: [Bool] = quality.bitRate > 0 ? [true] : [true, false]
+
+        for line in candidates {
+            for includeRatio in variants {
+                guard let url = try? buildURL(
+                    line: line,
+                    quality: quality,
+                    viewerUid: viewerUid,
+                    includeRatio: includeRatio
+                ) else {
+                    continue
+                }
+                if await isPlayable(url) {
+                    return Resolved(url: url, line: line)
+                }
+            }
+        }
+        throw HuyaError.noPlayback
+    }
+
+    /// 逐个校验画质，只保留真正可用的项，避免界面上出现点了就播不了的选项。
+    static func verifiedQualities(
+        lines: [HuyaLine],
+        qualities: [HuyaQuality],
+        viewerUid: Int64,
+        preferred: HuyaLine?
+    ) async -> [HuyaQuality] {
+        var result: [HuyaQuality] = []
+        var workingLine = preferred
+        for quality in qualities {
+            guard let resolved = try? await resolve(
+                lines: lines,
+                quality: quality,
+                viewerUid: viewerUid,
+                preferred: workingLine
+            ) else {
+                continue
+            }
+            result.append(quality)
+            workingLine = resolved.line
+        }
+        return result
     }
 }
