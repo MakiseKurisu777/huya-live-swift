@@ -1,14 +1,17 @@
 import AVKit
 import SwiftUI
 
-/// 播放器状态。负责播放 HLS，并在签名租约到期前重新获取播放地址。
+/// 播放器状态。负责播放 HLS，并在播放失败时向外部要一个新的可用地址。
 @MainActor
 final class PlayerModel: ObservableObject {
     @Published private(set) var isReady = false
     @Published private(set) var failure: String?
 
     private(set) var player: AVPlayer?
-    private var refreshTask: Task<Void, Never>?
+    private var statusObservation: NSKeyValueObservation?
+
+    /// 播放失败时由外部重新解析可用地址。
+    var retryHandler: (() async -> URL?)?
 
     /// 供 SwiftUI 属性初始化器在非隔离上下文里构造。
     nonisolated init() {}
@@ -16,6 +19,20 @@ final class PlayerModel: ObservableObject {
     func play(_ url: URL) {
         failure = nil
         let item = AVPlayerItem(url: url)
+
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            guard observed.status == .failed else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                guard let handler = self.retryHandler, let next = await handler() else {
+                    self.failure = "播放失败，请重试"
+                    return
+                }
+                self.play(next)
+            }
+        }
+
         if let player {
             player.replaceCurrentItem(with: item)
         } else {
@@ -27,21 +44,9 @@ final class PlayerModel: ObservableObject {
         isReady = true
     }
 
-    /// 到期前重新获取播放地址并切换，保持播放不中断。
-    func scheduleRefresh(at date: Date, action: @escaping () async -> URL?) {
-        refreshTask?.cancel()
-        let delay = max(date.timeIntervalSinceNow, 5)
-        refreshTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            guard let url = await action() else { return }
-            self?.play(url)
-        }
-    }
-
     func stop() {
-        refreshTask?.cancel()
-        refreshTask = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
