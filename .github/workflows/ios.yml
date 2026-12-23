@@ -8,6 +8,7 @@ permissions:
 
 env:
   APP_VERSION: "1.1.1"
+  APP_BUILD: "10"
 
 concurrency:
   group: ios-${{ github.ref }}
@@ -16,7 +17,7 @@ concurrency:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +49,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             MARKETING_VERSION="$APP_VERSION" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}"
+            CURRENT_PROJECT_VERSION="$APP_BUILD"
 
       - name: Package unsigned IPA
         run: |
@@ -58,7 +59,7 @@ jobs:
             echo "app not found in archive"
             exit 1
           fi
-          IPA_NAME="HuyaLive-${APP_VERSION}-build${{ github.run_number }}-unsigned.ipa"
+          IPA_NAME="HuyaLive-${APP_VERSION}-build${APP_BUILD}-unsigned.ipa"
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           (cd build && zip -r -q "../$IPA_NAME" Payload)
@@ -68,7 +69,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.APP_VERSION }}-build${{ github.run_number }}
-          name: Huya Live ${{ env.APP_VERSION }} (build ${{ github.run_number }})
+          tag_name: v${{ env.APP_VERSION }}-build${{ env.APP_BUILD }}
+          name: Huya Live ${{ env.APP_VERSION }} (build ${{ env.APP_BUILD }})
           files: ${{ env.IPA_NAME }}
           generate_release_notes: true
