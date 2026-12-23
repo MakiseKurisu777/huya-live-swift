@@ -208,7 +208,10 @@ final class LivePlayerModel: ObservableObject {
 
     private func recreatePiPController(for layer: AVPlayerLayer) {
         pipController?.delegate = nil
-        let controller = AVPictureInPictureController(playerLayer: layer)
+        guard let controller = AVPictureInPictureController(playerLayer: layer) else {
+            pipController = nil
+            return
+        }
         controller.delegate = pipProxy
         controller.canStartPictureInPictureAutomaticallyFromInline = autoPiPEnabled
         pipController = controller

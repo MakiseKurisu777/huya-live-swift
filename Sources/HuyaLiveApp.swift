@@ -41,6 +41,7 @@ struct RootView: View {
     @EnvironmentObject private var auth: HuyaAuth
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var store: LocalStore
+    @EnvironmentObject private var toast: ToastCenter
     @State private var selection = 0
     @State private var pipRoom: HuyaRoom?
 
