@@ -3,8 +3,8 @@ import Foundation
 
 /// 虎牙弹幕客户端。
 ///
-/// 负责：登录态 WebSocket 连接、断线指数退避重连、30 秒心跳、批量刷新消息（降低 UI 压力），
-/// 以及通过 `liveui.sendMessage`（WUP/Tars）发送弹幕并解析服务端回应。
+/// 负责：WebSocket 连接（自研无压缩客户端）、断线指数退避重连、30 秒心跳、
+/// 批量刷新消息（降低 UI 压力），以及通过 `liveui.sendMessage`（WUP/Tars）发送弹幕并解析服务端回应。
 @MainActor
 final class HuyaDanmaku: ObservableObject {
     enum ConnectionState: Equatable {
@@ -20,8 +20,12 @@ final class HuyaDanmaku: ObservableObject {
     @Published private(set) var popularity: Int64?
     @Published private(set) var connectionState: ConnectionState = .idle
     @Published private(set) var isSending = false
+    /// 最近一次断开的原因，用于端上排查弹幕连接问题。
+    @Published private(set) var lastDisconnectReason: String?
     /// 每刷新一批消息递增一次，供弹幕浮层与信息流触发滚动，避免监听整个消息数组。
     @Published private(set) var messageSeq = 0
+    /// 已累计收到的消息条数（含被 200 条上限裁掉的历史），用于信息流准确统计未读数。
+    @Published private(set) var messageTotal = 0
 
     private struct Config {
         let anchorUid: Int64
@@ -54,9 +58,7 @@ final class HuyaDanmaku: ObservableObject {
     }
 
     private var config: Config?
-    private var socket: URLSessionWebSocketTask?
-    private var session: URLSession?
-    private var receiveTask: Task<Void, Never>?
+    private var socket: HuyaSocket?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var flushTask: Task<Void, Never>?
@@ -82,12 +84,14 @@ final class HuyaDanmaku: ObservableObject {
         viewerUid = viewer.uid
         isStopped = false
         reconnectAttempt = 0
+        lastDisconnectReason = nil
         messages.removeAll()
         popularity = nil
         bufferedMessages.removeAll()
         bufferedPopularity = nil
         ownEchoes.removeAll()
         messageSeq = 0
+        messageTotal = 0
         connect()
     }
 
@@ -95,16 +99,16 @@ final class HuyaDanmaku: ObservableObject {
         isStopped = true
         reconnectTask?.cancel()
         reconnectTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         flushTask?.cancel()
         flushTask = nil
-        socket?.cancel(with: .goingAway, reason: nil)
+        let old = socket
         socket = nil
-        session?.invalidateAndCancel()
-        session = nil
+        old?.onOpen = nil
+        old?.onData = nil
+        old?.onClose = nil
+        old?.close()
         connectionState = .idle
         failAllPending("弹幕连接已关闭")
         bufferedMessages.removeAll()
@@ -113,7 +117,6 @@ final class HuyaDanmaku: ObservableObject {
 
     private func connect() {
         guard !isStopped, let config else { return }
-        receiveTask?.cancel()
         heartbeatTask?.cancel()
         flushTask?.cancel()
         reconnectTask?.cancel()
@@ -127,76 +130,48 @@ final class HuyaDanmaku: ObservableObject {
             url = URL(string: "wss://wsapi.huya.com/")!
         }
 
-        var request = URLRequest(url: url)
-        request.setValue("https://www.huya.com", forHTTPHeaderField: "Origin")
-        request.setValue(HuyaAPI.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        let ws = HuyaSocket(url: url)
+        socket = ws
+        ws.onOpen = { [weak self, weak ws] in
+            guard let self, let ws, self.socket === ws else { return }
+            self.handleOpen(ws: ws, config: config)
+        }
+        ws.onData = { [weak self, weak ws] data in
+            guard let self, let ws, self.socket === ws else { return }
+            self.consume(data)
+        }
+        ws.onClose = { [weak self, weak ws] reason in
+            guard let self, let ws, self.socket === ws else { return }
+            self.socket = nil
+            self.handleDisconnect(reason: reason)
+        }
+        ws.connect()
+    }
 
-        let session = URLSession(configuration: .default)
-        self.session?.invalidateAndCancel()
-        self.session = session
-        let sock = session.webSocketTask(with: request)
-        self.socket = sock
-        sock.resume()
+    private func handleOpen(ws: HuyaSocket, config: Config) {
+        ws.send(HuyaDanmakuPacket.join(anchorUid: config.anchorUid))
+        ws.send(HuyaDanmakuPacket.heartbeat())
+        connectionState = .connected
+        reconnectAttempt = 0
+        lastDisconnectReason = nil
 
-        let joinData = HuyaDanmakuPacket.join(anchorUid: config.anchorUid)
-        let heartbeat = HuyaDanmakuPacket.heartbeat()
-
-        heartbeatTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled else { return }
-            do {
-                try await sock.send(.data(joinData))
-                try await sock.send(.data(heartbeat))
-            } catch {
-                return
-            }
-            guard let self, self.socket === sock else { return }
-            self.connectionState = .connected
-            self.reconnectAttempt = 0
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self, weak ws] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
-                guard !Task.isCancelled else { return }
-                do {
-                    try await sock.send(.data(heartbeat))
-                } catch {
-                    break
-                }
-            }
-        }
-
-        receiveTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    let incoming = try await sock.receive()
-                    guard !Task.isCancelled else { return }
-                    let payload: Data
-                    switch incoming {
-                    case .data(let data):
-                        payload = data
-                    case .string(let text):
-                        payload = Data(text.utf8)
-                    @unknown default:
-                        continue
-                    }
-                    self?.consume(payload)
-                } catch {
-                    if !Task.isCancelled {
-                        self?.handleDisconnect(for: sock)
-                    }
-                    break
-                }
+                guard !Task.isCancelled, let self, let ws, self.socket === ws else { return }
+                ws.send(HuyaDanmakuPacket.heartbeat())
             }
         }
     }
 
-    private func handleDisconnect(for sock: URLSessionWebSocketTask) {
-        guard socket === sock, !isStopped else { return }
-        socket?.cancel(with: .goingAway, reason: nil)
-        socket = nil
+    private func handleDisconnect(reason: String) {
+        guard !isStopped else { return }
         heartbeatTask?.cancel()
         heartbeatTask = nil
         failAllPending("弹幕连接已断开，请稍后重试")
         reconnectAttempt += 1
+        lastDisconnectReason = reason
         connectionState = .reconnecting(reconnectAttempt)
 
         let delaySeconds = min(8.0, pow(2.0, Double(min(reconnectAttempt - 1, 3))))
@@ -250,6 +225,7 @@ final class HuyaDanmaku: ObservableObject {
             let newMessages = bufferedMessages
             bufferedMessages.removeAll(keepingCapacity: true)
             messages.append(contentsOf: newMessages)
+            messageTotal &+= newMessages.count
             if messages.count > maxMessages {
                 messages.removeFirst(messages.count - maxMessages)
             }
@@ -311,33 +287,7 @@ final class HuyaDanmaku: ObservableObject {
         purgeOwnEchoes()
         ownEchoes.append((content: content, date: Date()))
 
-        let pending = PendingSend(id: requestId)
-        do {
-            let _: Void = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                pending.continuation = continuation
-                pendingSends[requestId] = pending
-                Task { [weak self] in
-                    do {
-                        try await sock.send(.data(frame))
-                    } catch {
-                        guard let self, let failed = self.pendingSends.removeValue(forKey: requestId) else { return }
-                        failed.fail("发送失败，请检查网络后重试")
-                        return
-                    }
-                    // 虎牙不一定对每条 sendMessage 都回包：5 秒内没有明确错误就算已发出。
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    guard let self, let stillPending = self.pendingSends.removeValue(forKey: requestId) else { return }
-                    stillPending.succeed()
-                }
-            }
-        } catch {
-            if let index = ownEchoes.lastIndex(where: { $0.content == content }) {
-                ownEchoes.remove(at: index)
-            }
-            throw error
-        }
-
+        // 服务端不会把自己的弹幕推回来，先本地回显；若收到明确的 905/拒绝回包再撤回。
         let own = HuyaDanmakuMessage(
             kind: .chat,
             userName: senderName.isEmpty ? "我" : senderName,
@@ -347,6 +297,28 @@ final class HuyaDanmaku: ObservableObject {
             isOwn: true
         )
         appendOwnMessage(own)
+
+        let pending = PendingSend(id: requestId)
+        do {
+            let _: Void = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                pending.continuation = continuation
+                pendingSends[requestId] = pending
+                sock.send(frame)
+                Task { [weak self] in
+                    // 虎牙不一定对每条 sendMessage 都回包：短时间内没有明确错误就算已发出。
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled else { return }
+                    guard let self, let stillPending = self.pendingSends.removeValue(forKey: requestId) else { return }
+                    stillPending.succeed()
+                }
+            }
+        } catch {
+            messages.removeAll { $0.id == own.id }
+            if let index = ownEchoes.lastIndex(where: { $0.content == content }) {
+                ownEchoes.remove(at: index)
+            }
+            throw error
+        }
     }
 
     private func appendOwnMessage(_ message: HuyaDanmakuMessage) {
@@ -355,6 +327,7 @@ final class HuyaDanmaku: ObservableObject {
             bufferedMessages.removeAll(keepingCapacity: true)
         }
         messages.append(message)
+        messageTotal &+= 1
         if messages.count > maxMessages {
             messages.removeFirst(messages.count - maxMessages)
         }

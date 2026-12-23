@@ -55,34 +55,22 @@ struct HomeView: View {
         NavigationLink {
             SearchView()
         } label: {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.18))
-                    Text("搜索主播、房间或游戏")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color(.secondarySystemBackground), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(Color(red: 1.0, green: 0.78, blue: 0.25).opacity(0.9), lineWidth: 1.5)
-                )
-
-                Image(systemName: "gamecontroller")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Image(systemName: "calendar.badge.clock")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Image(systemName: "plus.circle")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.18))
+                Text("搜索主播、房间或游戏")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color(red: 1.0, green: 0.78, blue: 0.25).opacity(0.9), lineWidth: 1.5)
+            )
         }
         .buttonStyle(.pressable)
     }
@@ -255,7 +243,7 @@ struct HomeView: View {
                 hasMoreMap[category] = false
             }
         } catch {
-            hasMoreMap[category] = false
+            // 分页失败不直接判定「没有更多」，下次滚动到底部还会重试。
         }
     }
 }

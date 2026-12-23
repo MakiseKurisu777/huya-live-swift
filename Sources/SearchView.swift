@@ -45,6 +45,7 @@ struct SearchView: View {
         }
         .background(Color(.systemBackground))
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .task(id: "\(keyword)#\(submitNonce)") {
             let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
@@ -277,6 +278,7 @@ struct SearchView: View {
         searchToken += 1
         let token = searchToken
         isSearching = true
+        isLoadingMore = false
         errorMessage = nil
         defer {
             if token == searchToken { isSearching = false }
@@ -302,10 +304,14 @@ struct SearchView: View {
     private func loadMore() async {
         let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hasMore, !isSearching, !isLoadingMore, !text.isEmpty, !rooms.isEmpty else { return }
+        let token = searchToken
         isLoadingMore = true
         defer { isLoadingMore = false }
         do {
             let next = try await HuyaAPI.search(keyword: text, page: page + 1)
+            guard !Task.isCancelled, token == searchToken,
+                  text == keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            else { return }
             if next.isEmpty {
                 hasMore = false
                 return
@@ -314,7 +320,7 @@ struct SearchView: View {
             rooms.append(contentsOf: next.filter { seen.insert($0.roomId).inserted })
             page += 1
         } catch {
-            hasMore = false
+            // 保留 hasMore，网络恢复后可继续翻页。
         }
     }
 }

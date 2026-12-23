@@ -60,13 +60,23 @@ final class HuyaAuth: ObservableObject {
         cookie = store.string(forKey: cookieKey) ?? ""
         uid = Int64(store.string(forKey: uidKey) ?? "") ?? 0
         nickname = store.string(forKey: nickKey) ?? ""
-        if let saved = store.string(forKey: guidKey), saved.count == 32 {
+        if let cookieGuid = normalizedGuid(cookieValue("guid")) {
+            viewerGuid = cookieGuid
+            store.set(cookieGuid, forKey: guidKey)
+        } else if let saved = normalizedGuid(store.string(forKey: guidKey) ?? "") {
             viewerGuid = saved
         } else {
             let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
             viewerGuid = generated
             store.set(generated, forKey: guidKey)
         }
+    }
+
+    /// 虎牙网页登录后会下发 32 位十六进制 `guid`，弹幕握手与发送优先复用它。
+    private func normalizedGuid(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard value.count == 32, value.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return value
     }
 
     /// 取得匿名观众身份。失败时保持为 0，签名会回退到本地兜底 uid。
@@ -102,6 +112,10 @@ final class HuyaAuth: ObservableObject {
         cookie = header
         uid = Int64(uidValue) ?? 0
         nickname = nickValue.removingPercentEncoding ?? nickValue
+        if let cookieGuid = normalizedGuid(firstValue(["guid"])) {
+            viewerGuid = cookieGuid
+            store.set(cookieGuid, forKey: guidKey)
+        }
         store.set(cookie, forKey: cookieKey)
         store.set(String(uid), forKey: uidKey)
         store.set(nickname, forKey: nickKey)

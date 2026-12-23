@@ -23,7 +23,8 @@ extension AppSettings.VideoDisplayMode {
 final class PlaybackKeeper {
     static let shared = PlaybackKeeper()
 
-    weak var model: LivePlayerModel?
+    /// 强持有播放器模型：离开直播间后直播间视图会被释放，弱引用会让画中画立即消失。
+    var model: LivePlayerModel?
     var room: HuyaRoom?
     /// 用户离开直播间后由画中画接管，点击画中画「回到播放页」时需要重新打开直播间。
     var needsReopen = false
@@ -170,6 +171,9 @@ final class LivePlayerModel: ObservableObject {
     }
 
     func stop() {
+        if isPiPActive {
+            pipController?.stopPictureInPicture()
+        }
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
@@ -245,17 +249,23 @@ final class LivePlayerModel: ObservableObject {
 
     fileprivate func handlePiPDidStop() {
         isPiPActive = false
-        guard stopPlaybackWhenPiPStops else { return }
-        stopPlaybackWhenPiPStops = false
-        let callback = onPiPStopped
-        onPiPStopped = nil
-        callback?()
+        finishPiPStop()
     }
 
     fileprivate func handlePiPFailed() {
         isPiPActive = false
-        if stopPlaybackWhenPiPStops {
-            handlePiPDidStop()
+        finishPiPStop()
+    }
+
+    private func finishPiPStop() {
+        let shouldStop = stopPlaybackWhenPiPStops
+        stopPlaybackWhenPiPStops = false
+        let callback = onPiPStopped
+        onPiPStopped = nil
+        if shouldStop, let callback {
+            callback()
+        } else {
+            PlaybackKeeper.shared.clear()
         }
     }
 

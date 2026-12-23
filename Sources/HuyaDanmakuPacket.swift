@@ -40,8 +40,9 @@ enum HuyaDanmakuFrame {
 /// 协议要点：
 /// - 连接：`wss://wsapi.huya.com/`，登录后带 `baseinfo` 查询参数（Tars 结构、Base64）；
 /// - 订阅：command 16，组名按**主播 uid** 订阅 `live:<uid>` 与 `chat:<uid>`；
-/// - 心跳：command 20，每 30 秒一次；
-/// - 推送：command 7 单条 / command 22 批量，外层 `tag1` 是 uri、`tag2` 是负载；
+/// - 心跳：command 20，每 30 秒一次（完整字段 `00141d000c2c36004c`）；
+/// - 推送：command 7 单条（`tag1` uri、`tag2` 负载），command 22 批量
+///   （`tag0` 组名、`tag1` 为 list<struct>，每项 `tag0` uri、`tag1` 负载）；
 /// - 发弹幕：command 3（WUP 请求，`liveui.sendMessage`），回应 command 4。
 enum HuyaDanmakuPacket {
     static let joinCommand: Int64 = 16
@@ -66,6 +67,9 @@ enum HuyaDanmakuPacket {
         let command = TarsWriter()
         command.writeInt(heartbeatCommand, tag: 0)
         command.writeBytes([], tag: 1)
+        command.writeInt(0, tag: 2)
+        command.writeString("", tag: 3)
+        command.writeInt(0, tag: 4)
         return command.data
     }
 
@@ -223,9 +227,14 @@ enum HuyaDanmakuPacket {
             let body = outer.readBytes(tag: 1)
             guard !body.isEmpty else { return [] }
             let group = TarsReader(body)
+            _ = group.readString(tag: 0)
             var result: [HuyaDanmakuMessage] = []
             for item in group.structList(tag: 1) {
-                result.append(contentsOf: decodePushReader(TarsReader(item)))
+                let entry = TarsReader(item)
+                let uri = entry.readInt(tag: 0)
+                let payload = entry.readBytes(tag: 1)
+                guard uri > 0, !payload.isEmpty else { continue }
+                result.append(contentsOf: decodePayload(uri: uri, payload: payload))
             }
             return result.isEmpty ? [] : [.messages(result)]
         default:
@@ -236,7 +245,11 @@ enum HuyaDanmakuPacket {
     private static func decodePushReader(_ reader: TarsReader) -> [HuyaDanmakuMessage] {
         let uri = reader.readInt(tag: 1)
         let payload = reader.readBytes(tag: 2)
-        guard !payload.isEmpty else { return [] }
+        guard uri > 0, !payload.isEmpty else { return [] }
+        return decodePayload(uri: uri, payload: payload)
+    }
+
+    private static func decodePayload(uri: Int64, payload: [UInt8]) -> [HuyaDanmakuMessage] {
         let inner = TarsReader(payload)
 
         switch uri {

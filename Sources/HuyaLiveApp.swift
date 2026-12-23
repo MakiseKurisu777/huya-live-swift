@@ -1,9 +1,20 @@
 import AVFoundation
 import Combine
 import SwiftUI
+import UIKit
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    /// 全局方向锁：首页/竖屏直播间只允许竖屏，进入全屏播放器时切到横屏。
+    static var orientationLock: UIInterfaceOrientationMask = .portrait
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        AppDelegate.orientationLock
+    }
+}
 
 @main
 struct HuyaLiveApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var auth = HuyaAuth()
     @StateObject private var settings = AppSettings()
     @StateObject private var store = LocalStore()
@@ -44,6 +55,7 @@ struct RootView: View {
     @EnvironmentObject private var toast: ToastCenter
     @State private var selection = 0
     @State private var pipRoom: HuyaRoom?
+    @State private var didBootstrap = false
 
     var body: some View {
         TabView(selection: $selection) {
@@ -67,6 +79,8 @@ struct RootView: View {
             ToastOverlay()
         }
         .onAppear {
+            guard !didBootstrap else { return }
+            didBootstrap = true
             auth.restore()
             settings.restore()
             store.restore()
@@ -79,6 +93,13 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .openRoomFromPiP)) { _ in
             guard PlaybackKeeper.shared.needsReopen, let room = PlaybackKeeper.shared.room else { return }
             PlaybackKeeper.shared.needsReopen = false
+            // 旧的画中画播放器先彻底停止，避免与新打开直播间的播放器同时出声。
+            let keeper = PlaybackKeeper.shared
+            let old = keeper.model
+            old?.stopPlaybackWhenPiPStops = false
+            old?.stopPiP()
+            old?.stop()
+            keeper.clear()
             pipRoom = room
         }
         .fullScreenCover(item: $pipRoom) { room in

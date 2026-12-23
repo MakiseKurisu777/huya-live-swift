@@ -3,11 +3,39 @@ import SwiftUI
 import UIKit
 
 /// 强制横屏或恢复竖屏。
+@MainActor
 enum OrientationManager {
+    private static var generation = 0
+
     static func force(_ mask: UIInterfaceOrientationMask) {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
-        UIViewController.attemptRotationToDeviceOrientation()
+        AppDelegate.orientationLock = mask
+        generation += 1
+        let token = generation
+        apply(mask)
+        // fullScreenCover 刚出现时宿主控制器可能还没完成布局，短暂后补一次请求。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+            guard token == generation else { return }
+            apply(mask)
+        }
+    }
+
+    private static func apply(_ mask: UIInterfaceOrientationMask) {
+        var handled = false
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            handled = true
+            for window in scene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                var presented = window.rootViewController?.presentedViewController
+                while let controller = presented {
+                    controller.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    presented = controller.presentedViewController
+                }
+            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        }
+        if handled {
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
     }
 }
 
@@ -109,37 +137,43 @@ struct RoomView: View {
     @State private var showDanmakuSheet = false
     @State private var showVideoSheet = false
     @State private var showLogin = false
-    @State private var draft = ""
     @State private var isSending = false
     @State private var exitWithPiP = false
     @State private var wasPlayingBeforeBackground = false
     @State private var pollTask: Task<Void, Never>?
     @State private var sleepTask: Task<Void, Never>?
     @State private var switchTask: Task<Void, Never>?
+    @State private var qualityTask: Task<Void, Never>?
     @FocusState private var composerFocused: Bool
 
     var body: some View {
         GeometryReader { proxy in
+            let topInset = proxy.safeAreaInsets.top > 0 ? proxy.safeAreaInsets.top : windowTopInset
             ZStack {
                 Color(.systemBackground).ignoresSafeArea()
                 if let detail, !detail.isLiving {
                     offlineContent(detail: detail)
                 } else {
-                    liveContent(size: proxy.size)
+                    liveContent(size: proxy.size, topInset: topInset)
+                        .environment(\.colorScheme, .light)
                 }
 
-                if isLoading && detail == nil {
+                if isLoading && player.currentURL == nil {
                     ProgressView("正在进入直播间…")
                         .font(.footnote)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 14)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                } else if let errorMessage, detail == nil {
+                } else if let errorMessage, detail == nil || (detail?.isLiving == true && player.currentURL == nil) {
                     ErrorPlaceholder(message: errorMessage) { await prepare() }
+                        .padding(24)
+                        .background(Color(.systemBackground).opacity(0.96))
                 }
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
+        .preferredColorScheme(detail?.isLiving == true ? ColorScheme.dark : nil)
         .task { await prepare() }
         .onDisappear { handleDisappear() }
         .onChange(of: danmaku.popularity) { _, value in
@@ -168,15 +202,26 @@ struct RoomView: View {
                 .environmentObject(store)
                 .environmentObject(toast)
         }
-        .fullScreenCover(isPresented: $showFullscreen) { fullscreenCover }
+        .fullScreenCover(isPresented: $showFullscreen, onDismiss: {
+            OrientationManager.force(.portrait)
+        }) { fullscreenCover }
+    }
+
+    /// 顶部安全区高度兜底：个别布局阶段 GeometryReader 报 0 时使用窗口真实值。
+    private var windowTopInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets.top ?? 0
     }
 
     // MARK: - 竖屏布局
 
-    private func liveContent(size: CGSize) -> some View {
+    private func liveContent(size: CGSize, topInset: CGFloat) -> some View {
         ScrollView {
             VStack(spacing: 0) {
-                portraitPlayer(width: size.width)
+                portraitPlayer(width: size.width, topInset: topInset)
                 infoSection
                 if let notice = detail?.notice, !notice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     noticeCard(notice)
@@ -185,6 +230,7 @@ struct RoomView: View {
                 recommendSection
             }
         }
+        .ignoresSafeArea(edges: .top)
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) { composerBar }
         .background(Color(.systemBackground))
@@ -194,7 +240,7 @@ struct RoomView: View {
         min(max(size.height * 0.36, 220), 340)
     }
 
-    private func portraitPlayer(width: CGFloat) -> some View {
+    private func portraitPlayer(width: CGFloat, topInset: CGFloat) -> some View {
         let height = width * 9.0 / 16.0
         return ZStack {
             Color.black
@@ -207,11 +253,26 @@ struct RoomView: View {
             .frame(width: width, height: height)
 
             if settings.danmakuEnabled && settings.danmakuOverlayEnabled {
-                DanmakuBulletOverlay(danmaku: danmaku)
+                DanmakuBulletOverlay(danmaku: danmaku, laneCount: 4, topOffset: topInset)
                     .frame(width: width, height: height)
             }
 
-            if player.isBuffering {
+            // 从屏幕最顶端开始铺渐变，覆盖状态栏与顶栏，亮色画面上也能看清控件。
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.9),
+                    Color.black.opacity(0.56),
+                    Color.black.opacity(0.2),
+                    Color.clear,
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: topInset + 120)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .allowsHitTesting(false)
+
+            if player.isBuffering && player.failure == nil {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.1)
@@ -247,23 +308,15 @@ struct RoomView: View {
             VStack(spacing: 0) {
                 portraitHeader
                     .padding(.horizontal, 10)
-                    .padding(.top, 6)
-                    .padding(.bottom, 22)
-                    .background(
-                        LinearGradient(
-                            colors: [.black.opacity(0.74), .black.opacity(0.32), .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                    .padding(.top, topInset + 6)
                 Spacer(minLength: 0)
                 portraitControls
                     .padding(.horizontal, 12)
-                    .padding(.top, 22)
+                    .padding(.top, 18)
                     .padding(.bottom, 8)
                     .background(
                         LinearGradient(
-                            colors: [.clear, .black.opacity(0.72)],
+                            colors: [.clear, .black.opacity(0.78)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -272,7 +325,6 @@ struct RoomView: View {
         }
         .frame(width: width, height: height)
         .clipped()
-        .background(Color.black.ignoresSafeArea(edges: .top))
     }
 
     private var portraitHeader: some View {
@@ -814,7 +866,8 @@ struct RoomView: View {
                 switchStream(quality: nil, lineType: type, updateManualLine: true)
             },
             onReload: { reloadPlayer() },
-            onFollow: { toggleFollow() }
+            onFollow: { toggleFollow() },
+            draft: $draft
         )
         .environmentObject(auth)
         .environmentObject(settings)
@@ -883,6 +936,8 @@ struct RoomView: View {
     }
 
     private func prepare() async {
+        qualityTask?.cancel()
+        qualityTask = nil
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -926,7 +981,8 @@ struct RoomView: View {
             let lines = loaded.lines
             let allQualities = loaded.qualities
             let preferred = resolved.line
-            Task {
+            qualityTask?.cancel()
+            qualityTask = Task {
                 let verified = await HuyaPlayURL.verifiedQualities(
                     lines: lines,
                     qualities: allQualities,
@@ -944,16 +1000,17 @@ struct RoomView: View {
                 }
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func startDanmaku(for detail: HuyaRoomDetail) {
-        let anchorUid = detail.presenterUid > 0 ? detail.presenterUid : detail.topSid
-        let topSid = detail.topSid > 0 ? detail.topSid : anchorUid
-        let presenterUid = detail.presenterUid > 0 ? detail.presenterUid : anchorUid
+        // 订阅组必须用频道/房间 topSid（实测 presenter uid 与 topSid 相同时可收到群聊推送）。
+        let topSid = detail.topSid > 0 ? detail.topSid : detail.presenterUid
+        let presenterUid = detail.presenterUid > 0 ? detail.presenterUid : topSid
         danmaku.start(
-            anchorUid: anchorUid,
+            anchorUid: topSid,
             topSid: topSid,
             subSid: detail.subSid,
             presenterUid: presenterUid,
@@ -1061,6 +1118,9 @@ struct RoomView: View {
 
     private func reloadPlayer() {
         Haptic.light()
+        if let detail, detail.isLiving, !danmaku.connectionState.isConnected {
+            startDanmaku(for: detail)
+        }
         if selectedQuality != nil {
             switchStream(quality: selectedQuality, isReload: true)
         } else if detail != nil {
@@ -1179,6 +1239,7 @@ struct RoomView: View {
             if player.startPiP() {
                 armExitPiP()
                 exitWithPiP = true
+                danmaku.stop()
                 Haptic.light()
                 dismiss()
                 return
@@ -1187,6 +1248,7 @@ struct RoomView: View {
         if player.isPiPActive {
             armExitPiP()
             exitWithPiP = true
+            danmaku.stop()
             Haptic.light()
             dismiss()
             return
@@ -1210,8 +1272,9 @@ struct RoomView: View {
     private func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            let isActivePlayback = (player.isPlaying || player.isBuffering) && player.failure == nil
             if settings.keepPlayingInBackground && settings.autoPiPInBackground
-                && player.isPlaying && player.isPiPSupported && !player.isPiPActive {
+                && isActivePlayback && player.isPiPSupported && !player.isPiPActive {
                 if player.startPiP() {
                     PlaybackKeeper.shared.model = player
                     PlaybackKeeper.shared.room = detail?.room ?? room
@@ -1232,13 +1295,30 @@ struct RoomView: View {
     }
 
     private func handleDisappear() {
+        // 进入横屏全屏浮层时宿主并未真正离开，轮询/定时任务需要保持运行。
+        if showFullscreen { return }
+        qualityTask?.cancel()
+        qualityTask = nil
         pollTask?.cancel()
         pollTask = nil
         sleepTask?.cancel()
         sleepTask = nil
         switchTask?.cancel()
         switchTask = nil
-        if showFullscreen || exitWithPiP || player.isPiPActive {
+        if exitWithPiP {
+            danmaku.stop()
+            return
+        }
+        if player.isPiPActive {
+            PlaybackKeeper.shared.model = player
+            PlaybackKeeper.shared.room = detail?.room ?? room
+            PlaybackKeeper.shared.needsReopen = true
+            player.stopPlaybackWhenPiPStops = true
+            player.onPiPStopped = { [weak player] in
+                PlaybackKeeper.shared.clear()
+                player?.stop()
+            }
+            danmaku.stop()
             return
         }
         player.stop()
@@ -1274,6 +1354,7 @@ private struct FullscreenRoomView: View {
     let onSelectLine: (String?) -> Void
     let onReload: () -> Void
     let onFollow: () -> Void
+    @Binding var draft: String
 
     @EnvironmentObject private var auth: HuyaAuth
     @EnvironmentObject private var settings: AppSettings
@@ -1286,7 +1367,6 @@ private struct FullscreenRoomView: View {
     @State private var showDanmakuPanel = false
     @State private var showVideoPanel = false
     @State private var showLogin = false
-    @State private var draft = ""
     @State private var isSending = false
     @State private var hideTask: Task<Void, Never>?
     @FocusState private var inputFocused: Bool
@@ -1399,6 +1479,7 @@ private struct FullscreenRoomView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             OrientationManager.force(.landscape)
+            showControls = true
             scheduleHide()
         }
         .onDisappear {
@@ -1449,30 +1530,42 @@ private struct FullscreenRoomView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            PlayerGlassButton(icon: "xmark", size: 38) {
+        ViewThatFits(in: .horizontal) {
+            topBarContent(showLabels: true)
+            topBarContent(showLabels: false)
+        }
+    }
+
+    private func topBarContent(showLabels: Bool) -> some View {
+        HStack(spacing: showLabels ? 10 : 6) {
+            PlayerGlassButton(icon: "xmark", size: showLabels ? 38 : 34) {
                 exitFullscreen()
             }
 
-            RemoteImage(
-                url: URL(string: displayAvatar),
-                placeholderSymbol: "person.crop.circle.fill",
-                maxPixel: 120
-            )
-            .frame(width: 38, height: 38)
-            .clipShape(Circle())
-            .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
+            if showLabels {
+                RemoteImage(
+                    url: URL(string: displayAvatar),
+                    placeholderSymbol: "person.crop.circle.fill",
+                    maxPixel: 120
+                )
+                .frame(width: 38, height: 38)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
+            }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(displayNick)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Text(popularity.isEmpty ? "直播中" : "热度 \(popularity)")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .lineLimit(1)
+                if showLabels {
+                    Text(popularity.isEmpty ? "直播中" : "热度 \(popularity)")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
             }
+            .frame(maxWidth: showLabels ? nil : 68, alignment: .leading)
 
             Button {
                 onFollow()
@@ -1480,8 +1573,8 @@ private struct FullscreenRoomView: View {
                 Text(isFollowing ? "已关注" : "关注")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isFollowing ? Color.white.opacity(0.88) : Color.black.opacity(0.82))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, showLabels ? 12 : 9)
+                    .padding(.vertical, showLabels ? 7 : 6)
                     .background(
                         isFollowing
                             ? Color.white.opacity(0.22)
@@ -1491,15 +1584,15 @@ private struct FullscreenRoomView: View {
             }
             .buttonStyle(.pressable)
 
-            Spacer(minLength: 10)
+            Spacer(minLength: showLabels ? 10 : 4)
 
-            topBarButton(icon: "textformat.size", title: "弹幕设置", active: showDanmakuPanel) {
+            topBarButton(icon: "textformat.size", title: "弹幕设置", active: showDanmakuPanel, showTitle: showLabels) {
                 togglePanel(.danmaku)
             }
-            topBarButton(icon: "gearshape.fill", title: "视频设置", active: showVideoPanel) {
+            topBarButton(icon: "gearshape.fill", title: "视频设置", active: showVideoPanel, showTitle: showLabels) {
                 togglePanel(.video)
             }
-            topBarButton(icon: "arrow.clockwise", title: "重新加载", active: false) {
+            topBarButton(icon: "arrow.clockwise", title: "重新加载", active: false, showTitle: showLabels) {
                 onReload()
                 scheduleHide()
             }
@@ -1507,7 +1600,8 @@ private struct FullscreenRoomView: View {
                 topBarButton(
                     icon: player.isPiPActive ? "pip.exit" : "pip.enter",
                     title: "画中画",
-                    active: player.isPiPActive
+                    active: player.isPiPActive,
+                    showTitle: showLabels
                 ) {
                     togglePiP()
                 }
@@ -1515,7 +1609,7 @@ private struct FullscreenRoomView: View {
         }
     }
 
-    private func topBarButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func topBarButton(icon: String, title: String, active: Bool, showTitle: Bool, action: @escaping () -> Void) -> some View {
         Button {
             Haptic.light()
             action()
@@ -1523,93 +1617,118 @@ private struct FullscreenRoomView: View {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
-                Text(title)
-                    .font(.caption.weight(.medium))
+                if showTitle {
+                    Text(title)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
             }
             .foregroundStyle(active ? Theme.accent : .white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, showTitle ? 10 : 9)
+            .padding(.vertical, showTitle ? 8 : 9)
             .background(.black.opacity(0.44), in: Capsule())
             .overlay(
                 Capsule().stroke(active ? Theme.accent.opacity(0.85) : Color.white.opacity(0.22), lineWidth: 1)
             )
         }
         .buttonStyle(.pressable)
+        .accessibilityLabel(title)
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 10) {
-            PlayerGlassButton(icon: player.isPlaying ? "pause.fill" : "play.fill", size: 38) {
-                player.togglePlayPause()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                PlayerGlassButton(icon: player.isPlaying ? "pause.fill" : "play.fill", size: 38) {
+                    player.togglePlayPause()
+                }
+                danmakuToggle(showTitle: true)
+                qualityToggle(showTitle: true)
+                Spacer(minLength: 8)
+                composer(compact: false)
             }
+            HStack(spacing: 8) {
+                PlayerGlassButton(icon: player.isPlaying ? "pause.fill" : "play.fill", size: 32) {
+                    player.togglePlayPause()
+                }
+                danmakuToggle(showTitle: false)
+                qualityToggle(showTitle: false)
+                Spacer(minLength: 4)
+                composer(compact: true)
+            }
+        }
+    }
 
-            Button {
-                settings.danmakuEnabled.toggle()
-                Haptic.selection()
-                toast.show(
-                    settings.danmakuEnabled ? "弹幕已开启" : "弹幕已关闭",
-                    icon: "text.bubble",
-                    style: .info
-                )
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "text.bubble.fill")
-                        .font(.caption)
+    private func danmakuToggle(showTitle: Bool) -> some View {
+        Button {
+            settings.danmakuEnabled.toggle()
+            Haptic.selection()
+            toast.show(
+                settings.danmakuEnabled ? "弹幕已开启" : "弹幕已关闭",
+                icon: "text.bubble",
+                style: .info
+            )
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "text.bubble.fill")
+                    .font(.caption)
+                if showTitle {
                     Text(settings.danmakuEnabled ? "弹幕开" : "弹幕关")
                         .font(.caption.weight(.medium))
                 }
-                .foregroundStyle(settings.danmakuEnabled ? Theme.accent : Color.white.opacity(0.75))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.44), in: Capsule())
-                .overlay(
-                    Capsule().stroke(
-                        settings.danmakuEnabled ? Theme.accent.opacity(0.75) : Color.white.opacity(0.2),
-                        lineWidth: 1
-                    )
-                )
             }
-            .buttonStyle(.pressable)
+            .foregroundStyle(settings.danmakuEnabled ? Theme.accent : Color.white.opacity(0.75))
+            .padding(.horizontal, showTitle ? 11 : 9)
+            .padding(.vertical, showTitle ? 8 : 9)
+            .background(.black.opacity(0.44), in: Capsule())
+            .overlay(
+                Capsule().stroke(
+                    settings.danmakuEnabled ? Theme.accent.opacity(0.75) : Color.white.opacity(0.2),
+                    lineWidth: 1
+                )
+            )
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(settings.danmakuEnabled ? "关闭弹幕" : "开启弹幕")
+    }
 
-            Button {
-                togglePanel(.quality)
-            } label: {
-                HStack(spacing: 5) {
-                    if isSwitchingStream {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.caption)
-                    }
+    private func qualityToggle(showTitle: Bool) -> some View {
+        Button {
+            togglePanel(.quality)
+        } label: {
+            HStack(spacing: 5) {
+                if isSwitchingStream {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption)
+                }
+                if showTitle {
                     Text(selectedQuality?.name ?? "画质线路")
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     Image(systemName: "chevron.up")
                         .font(.system(size: 8, weight: .bold))
                 }
-                .foregroundStyle(showQualityPanel ? Theme.accent : .white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.44), in: Capsule())
-                .overlay(
-                    Capsule().stroke(
-                        showQualityPanel ? Theme.accent.opacity(0.85) : Color.white.opacity(0.22),
-                        lineWidth: 1
-                    )
-                )
             }
-            .buttonStyle(.pressable)
-
-            Spacer(minLength: 8)
-
-            composer
+            .foregroundStyle(showQualityPanel ? Theme.accent : .white)
+            .padding(.horizontal, showTitle ? 12 : 9)
+            .padding(.vertical, showTitle ? 8 : 9)
+            .background(.black.opacity(0.44), in: Capsule())
+            .overlay(
+                Capsule().stroke(
+                    showQualityPanel ? Theme.accent.opacity(0.85) : Color.white.opacity(0.22),
+                    lineWidth: 1
+                )
+            )
         }
+        .buttonStyle(.pressable)
+        .accessibilityLabel("画质与线路")
     }
 
     @ViewBuilder
-    private var composer: some View {
+    private func composer(compact: Bool) -> some View {
         if canSend {
             HStack(spacing: 8) {
                 HStack(spacing: 7) {
@@ -1631,9 +1750,9 @@ private struct FullscreenRoomView: View {
                             .foregroundStyle(draft.count >= 30 ? Theme.accent : Color.white.opacity(0.55))
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, compact ? 9 : 12)
                 .padding(.vertical, 9)
-                .frame(width: 300)
+                .frame(width: compact ? 168 : 300)
                 .background(.black.opacity(0.5), in: Capsule())
                 .overlay(
                     Capsule().stroke(
@@ -1655,8 +1774,9 @@ private struct FullscreenRoomView: View {
                                 .font(.subheadline.weight(.semibold))
                         }
                     }
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 64, height: 36)
+                    .frame(width: compact ? 46 : 64, height: 36)
                     .background(
                         trimmedDraft.isEmpty || isSending ? Color.white.opacity(0.22) : Theme.accent,
                         in: Capsule()
@@ -1679,9 +1799,9 @@ private struct FullscreenRoomView: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, compact ? 10 : 16)
                 .padding(.vertical, 9)
-                .frame(width: 300)
+                .frame(width: compact ? 220 : 300)
                 .background(Theme.accent.opacity(0.92), in: Capsule())
             }
             .buttonStyle(.pressable)

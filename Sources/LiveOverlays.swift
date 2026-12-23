@@ -10,7 +10,7 @@ struct DanmakuFeedView: View {
     @State private var autoScroll = true
     @State private var userInteracting = false
     @State private var unseenCount = 0
-    @State private var lastSeenCount = 0
+    @State private var lastSeenTotal = 0
 
     private var visibleMessages: [HuyaDanmakuMessage] {
         let keywords = settings.danmakuKeywords
@@ -62,21 +62,20 @@ struct DanmakuFeedView: View {
                     if distance < 42 {
                         autoScroll = true
                         unseenCount = 0
-                        lastSeenCount = visibleMessages.count
+                        lastSeenTotal = danmaku.messageTotal
                     } else if userInteracting && distance > 60 {
                         autoScroll = false
                     }
                 }
                 .onChange(of: danmaku.messageSeq) { _, _ in
-                    let count = visibleMessages.count
                     if autoScroll {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo("danmaku-feed-bottom", anchor: .bottom)
                         }
-                        lastSeenCount = count
+                        lastSeenTotal = danmaku.messageTotal
                         unseenCount = 0
                     } else {
-                        unseenCount = min(max(count - lastSeenCount, 1), 99)
+                        unseenCount = min(max(danmaku.messageTotal - lastSeenTotal, 1), 99)
                     }
                 }
 
@@ -85,7 +84,7 @@ struct DanmakuFeedView: View {
                         Haptic.light()
                         autoScroll = true
                         unseenCount = 0
-                        lastSeenCount = visibleMessages.count
+                        lastSeenTotal = danmaku.messageTotal
                         withAnimation(.easeOut(duration: 0.25)) {
                             proxy.scrollTo("danmaku-feed-bottom", anchor: .bottom)
                         }
@@ -130,6 +129,12 @@ struct DanmakuFeedView: View {
                 Text("弹幕连接断开，正在第 \(attempt) 次重连…")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                if let reason = danmaku.lastDisconnectReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             case .idle:
                 Text("弹幕未连接")
                     .font(.footnote)
@@ -200,12 +205,14 @@ struct DanmakuFeedRow: View {
 struct DanmakuBulletOverlay: View {
     @ObservedObject var danmaku: HuyaDanmaku
     @EnvironmentObject private var settings: AppSettings
+    var laneCount: Int = 5
+    var topOffset: CGFloat = 0
 
     @State private var bullets: [Bullet] = []
-    @State private var laneCursor = 0
+    @State private var laneFreeAt: [Date] = []
     @State private var lastSpawnedId: UUID?
+    @State private var hasSpawnedOnce = false
 
-    private let laneCount = 5
     private let maxBullets = 24
 
     struct Bullet: Identifiable {
@@ -221,7 +228,7 @@ struct DanmakuBulletOverlay: View {
         GeometryReader { geometry in
             ZStack(alignment: .topLeading) {
                 ForEach(bullets) { bullet in
-                    BulletText(bullet: bullet, containerWidth: geometry.size.width) {
+                    BulletText(bullet: bullet, containerWidth: geometry.size.width, topOffset: topOffset) {
                         bullets.removeAll { $0.id == bullet.id }
                     }
                 }
@@ -230,6 +237,11 @@ struct DanmakuBulletOverlay: View {
         }
         .clipped()
         .allowsHitTesting(false)
+        .onAppear {
+            lastSpawnedId = danmaku.messages.last?.id
+            hasSpawnedOnce = true
+            laneFreeAt = Array(repeating: .distantPast, count: max(1, laneCount))
+        }
         .onChange(of: danmaku.messageSeq) { _, _ in
             spawn()
         }
@@ -241,11 +253,18 @@ struct DanmakuBulletOverlay: View {
         var fresh: [HuyaDanmakuMessage] = []
         if let last = lastSpawnedId, let index = all.firstIndex(where: { $0.id == last }) {
             fresh = Array(all[(index + 1)...])
+        } else if hasSpawnedOnce {
+            fresh = all.last.map { [$0] } ?? []
         } else {
             fresh = Array(all.suffix(4))
         }
         lastSpawnedId = all.last?.id
+        hasSpawnedOnce = true
         guard !fresh.isEmpty else { return }
+        let lanes = max(1, laneCount)
+        if laneFreeAt.count != lanes {
+            laneFreeAt = Array(repeating: .distantPast, count: lanes)
+        }
 
         let keywords = settings.danmakuKeywords
         for message in fresh.prefix(6) {
@@ -264,20 +283,30 @@ struct DanmakuBulletOverlay: View {
             default:
                 continue
             }
-            let lane = laneCursor % laneCount
-            laneCursor += 1
+            let now = Date()
+            let lane: Int
+            if let free = laneFreeAt.firstIndex(where: { $0 <= now }) {
+                lane = free
+            } else if let earliest = laneFreeAt.indices.min(by: { laneFreeAt[$0] < laneFreeAt[$1] }) {
+                lane = earliest
+            } else {
+                lane = 0
+            }
+            let fontSize = CGFloat(settings.danmakuFontSize)
+            laneFreeAt[lane] = now.addingTimeInterval(max(2.8, Double(text.count) * 0.14 + 1.2))
             bullets.append(
                 Bullet(
                     text: text,
                     color: color,
                     lane: lane,
-                    fontSize: CGFloat(settings.danmakuFontSize),
+                    fontSize: fontSize,
                     opacity: settings.danmakuOpacity
                 )
             )
         }
-        if bullets.count > maxBullets {
-            bullets.removeFirst(bullets.count - maxBullets)
+        let cap = min(maxBullets, max(1, settings.danmakuMaxCount))
+        if bullets.count > cap {
+            bullets.removeFirst(bullets.count - cap)
         }
     }
 }
@@ -285,13 +314,15 @@ struct DanmakuBulletOverlay: View {
 private struct BulletText: View {
     let bullet: DanmakuBulletOverlay.Bullet
     let containerWidth: CGFloat
+    let topOffset: CGFloat
     let onFinish: () -> Void
 
     @State private var offsetX: CGFloat
 
-    init(bullet: DanmakuBulletOverlay.Bullet, containerWidth: CGFloat, onFinish: @escaping () -> Void) {
+    init(bullet: DanmakuBulletOverlay.Bullet, containerWidth: CGFloat, topOffset: CGFloat, onFinish: @escaping () -> Void) {
         self.bullet = bullet
         self.containerWidth = containerWidth
+        self.topOffset = topOffset
         self.onFinish = onFinish
         _offsetX = State(initialValue: containerWidth + 24)
     }
@@ -304,7 +335,7 @@ private struct BulletText: View {
             .lineLimit(1)
             .fixedSize()
             .opacity(bullet.opacity)
-            .offset(x: offsetX, y: 54 + CGFloat(bullet.lane) * (bullet.fontSize + 8))
+            .offset(x: offsetX, y: 54 + topOffset + CGFloat(bullet.lane) * (bullet.fontSize + 8))
             .onAppear {
                 let distance = containerWidth + 440
                 let duration = max(4.6, Double(distance) / 105.0)
