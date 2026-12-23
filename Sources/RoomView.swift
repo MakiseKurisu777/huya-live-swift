@@ -138,6 +138,7 @@ struct RoomView: View {
     @State private var showVideoSheet = false
     @State private var showLogin = false
     @State private var isSending = false
+    @State private var draft = ""
     @State private var exitWithPiP = false
     @State private var wasPlayingBeforeBackground = false
     @State private var pollTask: Task<Void, Never>?

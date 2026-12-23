@@ -330,7 +330,7 @@ final class HuyaSocket {
             frame.append(UInt8(count & 0xFF))
         } else {
             frame.append(0x80 | 127)
-            var value = UInt64(count)
+            let value = UInt64(count)
             for shift in stride(from: 56, through: 0, by: -8) {
                 frame.append(UInt8((value >> UInt64(shift)) & 0xFF))
             }
