@@ -9,9 +9,48 @@ import Foundation
 /// - 签名有效期约 24 小时，不需要频繁刷新。
 /// 因此按线路优先级生成候选，逐个校验后取第一个真正可播放的地址。
 enum HuyaPlayURL {
-    struct Resolved {
+    struct Resolved: @unchecked Sendable {
         let url: URL
         let line: HuyaLine
+    }
+
+    /// 播放地址解析缓存：同一房间/画质/身份在 6 小时内复用已验证地址，切画质、切线路、重进直播间都直接命中。
+    private actor URLCacheStore {
+        private struct Entry {
+            let resolved: Resolved
+            let storedAt: Date
+        }
+
+        private var entries: [String: Entry] = [:]
+        private let ttl: TimeInterval = 6 * 3600
+
+        func get(_ key: String) -> Resolved? {
+            guard let entry = entries[key], Date().timeIntervalSince(entry.storedAt) < ttl else { return nil }
+            return entry.resolved
+        }
+
+        func set(_ key: String, _ resolved: Resolved) {
+            entries[key] = Entry(resolved: resolved, storedAt: Date())
+            if entries.count > 64 {
+                let sorted = entries.sorted { $0.value.storedAt < $1.value.storedAt }
+                for (key, _) in sorted.prefix(sorted.count / 2) {
+                    entries.removeValue(forKey: key)
+                }
+            }
+        }
+    }
+
+    private static let cache = URLCacheStore()
+
+    private static func cacheKey(
+        lines: [HuyaLine],
+        quality: HuyaQuality,
+        viewerUid: Int64,
+        preferred: HuyaLine?,
+        lineOrder: [String]
+    ) -> String {
+        let linePart = lines.map { "\($0.cdnType):\($0.streamName):\($0.channelId):\($0.subChannelId)" }.joined(separator: ",")
+        return "\(linePart)|\(quality.bitRate)|\(viewerUid)|\(preferred?.cdnType ?? "-")|\(lineOrder.joined(separator: ","))"
     }
 
     /// 按虎牙网页播放器的规则对 AntiCode 模板签名。
@@ -147,8 +186,14 @@ enum HuyaPlayURL {
         quality: HuyaQuality,
         viewerUid: Int64,
         preferred: HuyaLine? = nil,
-        lineOrder: [String] = ["AL", "TX", "HS"]
+        lineOrder: [String] = ["AL", "TX", "HS"],
+        refresh: Bool = false
     ) async throws -> Resolved {
+        let key = cacheKey(lines: lines, quality: quality, viewerUid: viewerUid, preferred: preferred, lineOrder: lineOrder)
+        if !refresh, let cached = await cache.get(key) {
+            return cached
+        }
+
         var candidates = ordered(lines, lineOrder: lineOrder)
         if let preferred, let index = candidates.firstIndex(of: preferred) {
             candidates.remove(at: index)
@@ -169,14 +214,16 @@ enum HuyaPlayURL {
                     continue
                 }
                 if await isPlayable(url) {
-                    return Resolved(url: url, line: line)
+                    let resolved = Resolved(url: url, line: line)
+                    await cache.set(key, resolved)
+                    return resolved
                 }
             }
         }
         throw HuyaError.noPlayback
     }
 
-    /// 逐个校验画质，只保留真正可用的项，避免界面上出现点了就播不了的选项。
+    /// 并发校验画质，只保留真正可用的项，避免界面上出现点了就播不了的选项。
     static func verifiedQualities(
         lines: [HuyaLine],
         qualities: [HuyaQuality],
@@ -184,21 +231,27 @@ enum HuyaPlayURL {
         preferred: HuyaLine?,
         lineOrder: [String] = ["AL", "TX", "HS"]
     ) async -> [HuyaQuality] {
-        var result: [HuyaQuality] = []
-        var workingLine = preferred
-        for quality in qualities {
-            guard let resolved = try? await resolve(
-                lines: lines,
-                quality: quality,
-                viewerUid: viewerUid,
-                preferred: workingLine,
-                lineOrder: lineOrder
-            ) else {
-                continue
+        let targets = Array(qualities.prefix(12))
+        let workLine = preferred ?? ordered(lines, lineOrder: lineOrder).first
+        let available: Set<Int> = await withTaskGroup(of: (Int, Bool).self) { group in
+            for quality in targets {
+                group.addTask {
+                    let resolved = try? await resolve(
+                        lines: lines,
+                        quality: quality,
+                        viewerUid: viewerUid,
+                        preferred: workLine,
+                        lineOrder: lineOrder
+                    )
+                    return (quality.bitRate, resolved != nil)
+                }
             }
-            result.append(quality)
-            workingLine = resolved.line
+            var set = Set<Int>()
+            for await (bitRate, ok) in group where ok {
+                set.insert(bitRate)
+            }
+            return set
         }
-        return result
+        return targets.filter { available.contains($0.bitRate) }
     }
 }

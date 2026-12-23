@@ -39,7 +39,11 @@ struct SettingsView: View {
                 } header: {
                     Text("账号")
                 } footer: {
-                    Text("登录通过虎牙官方网页完成，账号信息只保存在本机。")
+                    if auth.isLoggedIn && !auth.hasSendSession && !auth.cookie.isEmpty {
+                        Text("当前登录状态缺少弹幕令牌（udb_biztoken），可能无法发弹幕。退出后重新登录即可恢复。")
+                    } else {
+                        Text("登录通过虎牙官方网页完成，账号信息只保存在本机。")
+                    }
                 }
 
                 Section("播放") {
@@ -53,11 +57,27 @@ struct SettingsView: View {
                             Text(item.title).tag(item)
                         }
                     }
+                    Picker("画面显示", selection: $settings.videoDisplayMode) {
+                        ForEach(AppSettings.VideoDisplayMode.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
                     Toggle("播放失败自动重试", isOn: $settings.autoRetry)
+                    Toggle("后台播放", isOn: $settings.keepPlayingInBackground)
+                    Toggle("切后台自动画中画", isOn: $settings.autoPiPInBackground)
+                    Toggle("离开直播间自动画中画", isOn: $settings.autoPiPOnLeaveRoom)
+                    Picker("定时关闭播放", selection: $settings.sleepMinutes) {
+                        Text("未开启").tag(0)
+                        Text("15 分钟").tag(15)
+                        Text("30 分钟").tag(30)
+                        Text("60 分钟").tag(60)
+                        Text("90 分钟").tag(90)
+                    }
                 }
 
                 Section("弹幕") {
                     Toggle("默认显示弹幕", isOn: $settings.danmakuEnabled)
+                    Toggle("滚动弹幕浮层", isOn: $settings.danmakuOverlayEnabled)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("字号 \(Int(settings.danmakuFontSize))")
                             .font(.subheadline)
@@ -78,8 +98,10 @@ struct SettingsView: View {
                 }
 
                 Section("通用") {
-                    Button("清除封面缓存") {
+                    Button("清除封面与网络缓存") {
                         URLCache.shared.removeAllCachedResponses()
+                        RemoteImageCache.shared.removeAll()
+                        Haptic.success()
                         cacheCleared = true
                     }
                     Button("清空观看历史") {

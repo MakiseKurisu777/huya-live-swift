@@ -1,18 +1,21 @@
 import AVFoundation
+import Combine
 import SwiftUI
-
-enum Theme {
-    /// 唯一的强调色，与应用图标一致。
-    static let accent = Color(red: 1.0, green: 0.42, blue: 0.17)
-}
 
 @main
 struct HuyaLiveApp: App {
     @StateObject private var auth = HuyaAuth()
     @StateObject private var settings = AppSettings()
     @StateObject private var store = LocalStore()
+    @StateObject private var toast = ToastCenter()
 
     init() {
+        // 加大 URL 缓存：封面、接口与播放列表统一缓存，减少重复网络请求。
+        URLCache.shared = URLCache(
+            memoryCapacity: 64 * 1024 * 1024,
+            diskCapacity: 256 * 1024 * 1024,
+            directory: nil
+        )
         // 允许后台继续播放（配合画中画）。
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -28,6 +31,7 @@ struct HuyaLiveApp: App {
                 .environmentObject(auth)
                 .environmentObject(settings)
                 .environmentObject(store)
+                .environmentObject(toast)
                 .tint(Theme.accent)
         }
     }
@@ -38,51 +42,55 @@ struct RootView: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var store: LocalStore
     @State private var selection = 0
+    @State private var pipRoom: HuyaRoom?
 
     var body: some View {
         TabView(selection: $selection) {
             HomeView()
-                .tabItem { Label("推荐", systemImage: "flame") }
+                .tabItem { Label("首页", systemImage: "house.fill") }
                 .tag(0)
 
             CategoryListView()
                 .tabItem { Label("分区", systemImage: "square.grid.2x2") }
                 .tag(1)
 
-            SearchView()
-                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
-                .tag(2)
-
             MineView()
                 .tabItem { Label("我的", systemImage: "person.crop.circle") }
-                .tag(3)
+                .tag(2)
 
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(4)
+                .tag(3)
+        }
+        .overlay(alignment: .top) {
+            ToastOverlay()
         }
         .onAppear {
             auth.restore()
             settings.restore()
             store.restore()
         }
-        // 任何设置变化都立即落盘。
-        .onChange(of: settings.qualityStrategy) { _, _ in settings.save() }
-        .onChange(of: settings.linePreference) { _, _ in settings.save() }
-        .onChange(of: settings.autoRetry) { _, _ in settings.save() }
-        .onChange(of: settings.danmakuEnabled) { _, _ in settings.save() }
-        .onChange(of: settings.danmakuFontSize) { _, _ in settings.save() }
-        .onChange(of: settings.danmakuOpacity) { _, _ in settings.save() }
-        .onChange(of: settings.danmakuMaxCount) { _, _ in settings.save() }
-        .onChange(of: settings.danmakuKeywordsText) { _, _ in settings.save() }
-        .onChange(of: settings.lastQualityBitRate) { _, _ in settings.save() }
-        .onChange(of: settings.pinnedAreas) { _, _ in settings.save() }
-        .onChange(of: settings.pinnedInitialized) { _, _ in settings.save() }
+        // 设置变化节流落盘，避免拖动滑块时频繁写 UserDefaults。
+        .onReceive(settings.objectWillChange.debounce(for: .milliseconds(350), scheduler: RunLoop.main)) { _ in
+            settings.save()
+        }
+        // 从画中画回到播放页：重新打开退出的直播间。
+        .onReceive(NotificationCenter.default.publisher(for: .openRoomFromPiP)) { _ in
+            guard PlaybackKeeper.shared.needsReopen, let room = PlaybackKeeper.shared.room else { return }
+            PlaybackKeeper.shared.needsReopen = false
+            pipRoom = room
+        }
+        .fullScreenCover(item: $pipRoom) { room in
+            RoomView(room: room)
+                .environmentObject(auth)
+                .environmentObject(settings)
+                .environmentObject(store)
+                .environmentObject(toast)
+        }
     }
 }
 
-/// 房间卡片。封面固定 16:9，标题与主播名各占一行。
-/// 没有封面的结果（例如未开播的主播）改用头像占位。
+/// 房间卡片。封面 16:9，底部渐变叠加主播名与热度，标题两行，分区胶囊。
 struct RoomCardView: View {
     let room: HuyaRoom
 
@@ -92,40 +100,68 @@ struct RoomCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            AsyncImage(url: imageURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    Rectangle()
-                        .fill(.quaternary)
-                        .overlay {
-                            Image(systemName: room.cover.isEmpty ? "person.crop.square" : "photo")
-                                .font(.title3)
-                                .foregroundStyle(.tertiary)
-                        }
-                }
-            }
-            .frame(maxWidth: .infinity)
+        VStack(alignment: .leading, spacing: 7) {
+            RemoteImage(
+                url: imageURL,
+                placeholderSymbol: room.cover.isEmpty ? "person.crop.square" : "photo",
+                maxPixel: 720
+            )
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 4) {
+                    if !room.nick.isEmpty {
+                        Text(room.nick)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if !room.popularity.isEmpty {
+                        HStack(spacing: 2) {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Color(red: 1.0, green: 0.68, blue: 0.2))
+                            Text(room.popularity)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+                .padding(.top, 24)
+                .background(
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.64)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
-            Text(room.title)
+            Text(room.title.isEmpty ? room.nick : room.title)
                 .font(.subheadline.weight(.medium))
-                .lineLimit(1)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .topLeading)
 
-            HStack(spacing: 6) {
-                Text(room.nick)
+            HStack(spacing: 3) {
+                Text(room.areaName.isEmpty ? "直播" : room.areaName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
-                if !room.popularity.isEmpty {
-                    Text(room.popularity)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Image(systemName: "ellipsis")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(90))
             }
         }
     }
@@ -143,6 +179,7 @@ struct ErrorPlaceholder: View {
             Text(message)
         } actions: {
             Button("重试") {
+                Haptic.light()
                 Task { await retry() }
             }
             .buttonStyle(.borderedProminent)

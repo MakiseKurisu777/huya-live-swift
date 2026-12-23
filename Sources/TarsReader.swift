@@ -258,4 +258,76 @@ final class TarsReader {
         }
         return []
     }
+
+    // MARK: - Map 读取
+
+    private func readStringValue(_ type: TarsType) -> String? {
+        switch type {
+        case .string1:
+            guard let length = readUInt8() else { return nil }
+            guard position + Int(length) <= bytes.count else { return nil }
+            let value = String(decoding: bytes[position..<(position + Int(length))], as: UTF8.self)
+            position += Int(length)
+            return value
+        case .string4:
+            guard let length = readUInt32() else { return nil }
+            guard position + Int(length) <= bytes.count else { return nil }
+            let value = String(decoding: bytes[position..<(position + Int(length))], as: UTF8.self)
+            position += Int(length)
+            return value
+        case .zeroTag:
+            return ""
+        default:
+            _ = skipField(type: type)
+            return nil
+        }
+    }
+
+    /// 读取指定 tag 的 map<string, string>。
+    func readStringMap(tag: Int) -> [String: String] {
+        position = origin
+        while let head = readHead() {
+            if head.tag == tag {
+                guard head.type == .map, let count = readIntAny(), count > 0 else { return [:] }
+                var result: [String: String] = [:]
+                for _ in 0..<count {
+                    guard let keyHead = readHead(), let key = readStringValue(keyHead.type) else { return result }
+                    guard let valueHead = readHead(), let value = readStringValue(valueHead.type) else { return result }
+                    result[key] = value
+                }
+                return result
+            }
+            guard skipField(type: head.type) else { break }
+        }
+        return [:]
+    }
+
+    /// 读取指定 tag 的 map<string, bytes>（TUP newData）。
+    func readBytesMap(tag: Int) -> [String: [UInt8]] {
+        position = origin
+        while let head = readHead() {
+            if head.tag == tag {
+                guard head.type == .map, let count = readIntAny(), count > 0 else { return [:] }
+                var result: [String: [UInt8]] = [:]
+                for _ in 0..<count {
+                    guard let keyHead = readHead(), let key = readStringValue(keyHead.type) else { return result }
+                    guard let valueHead = readHead() else { return result }
+                    if valueHead.type == .simpleList {
+                        guard let inner = readHead(), inner.type == .byte, let length = readIntAny(), length >= 0 else { return result }
+                        let n = Int(length)
+                        guard position + n <= bytes.count else { return result }
+                        result[key] = Array(bytes[position..<(position + n)])
+                        position += n
+                    } else if let string = readStringValue(valueHead.type) {
+                        result[key] = Array(string.utf8)
+                    } else {
+                        _ = skipField(type: valueHead.type)
+                    }
+                }
+                return result
+            }
+            guard skipField(type: head.type) else { break }
+        }
+        return [:]
+    }
 }

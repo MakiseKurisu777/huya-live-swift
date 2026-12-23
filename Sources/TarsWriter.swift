@@ -90,6 +90,33 @@ final class TarsWriter {
         }
     }
 
+
+    /// 写空列表（只写类型头与长度 0）。
+    func writeEmptyList(tag: Int) {
+        writeHead(type: .list, tag: tag)
+        writeInt(0, tag: 0)
+    }
+
+    /// 写 map<string, string>。
+    func writeStringMap(_ value: [String: String], tag: Int) {
+        writeHead(type: .map, tag: tag)
+        writeInt(Int64(value.count), tag: 0)
+        for (key, item) in value {
+            writeString(key, tag: 0)
+            writeString(item, tag: 1)
+        }
+    }
+
+    /// 写 map<string, bytes>，用于 WUP 请求体。
+    func writeBytesMap(_ entries: [(String, [UInt8])], tag: Int) {
+        writeHead(type: .map, tag: tag)
+        writeInt(Int64(entries.count), tag: 0)
+        for (key, value) in entries {
+            writeString(key, tag: 0)
+            writeBytes(value, tag: 1)
+        }
+    }
+
     func writeStructBegin(tag: Int) {
         writeHead(type: .structBegin, tag: tag)
     }

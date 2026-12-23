@@ -1,88 +1,261 @@
 import SwiftUI
 
-/// 全站推荐。支持下拉刷新与滚动到底自动加载下一页。
+/// 首页：搜索框 + 分类标签 + 双列直播信息流。分类数据本地缓存，切回秒开；支持下拉刷新与分页加载。
 struct HomeView: View {
+    @State private var selectedCategory = "recommend"
     @State private var rooms: [HuyaRoom] = []
-    @State private var page = 1
+    @State private var cache: [String: [HuyaRoom]] = [:]
+    @State private var pageMap: [String: Int] = [:]
+    @State private var hasMoreMap: [String: Bool] = [:]
     @State private var isLoading = false
     @State private var isLoadingMore = false
-    @State private var hasMore = true
     @State private var errorMessage: String?
+    @State private var requestToken = 0
 
-    private let columns = [GridItem(.adaptive(minimum: 168), spacing: 12)]
+    private let chips: [(id: String, title: String)] = [
+        ("recommend", "推荐"),
+        ("1", "网游"),
+        ("2", "单机"),
+        ("8", "娱乐"),
+        ("3", "手游"),
+    ]
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 14) {
-                    ForEach(rooms) { room in
-                        NavigationLink(value: room) {
-                            RoomCardView(room: room)
-                        }
-                        .buttonStyle(.plain)
-                        .onAppear {
-                            if room.id == rooms.last?.id {
-                                Task { await loadMore() }
-                            }
-                        }
-                    }
-
-                    if isLoadingMore {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                    }
+                LazyVStack(spacing: 10) {
+                    searchBar
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                    chipBar
+                    content
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(.bottom, 16)
             }
-            .navigationTitle("推荐")
+            .background(Color(.systemBackground))
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: HuyaRoom.self) { room in
                 RoomView(room: room)
             }
-            .refreshable { await load() }
-            .overlay {
-                if isLoading && rooms.isEmpty {
-                    ProgressView()
-                } else if let errorMessage, rooms.isEmpty {
-                    ErrorPlaceholder(message: errorMessage) { await load() }
-                }
+            .refreshable {
+                await load(category: selectedCategory)
             }
-            .task { await load() }
+            .task(id: selectedCategory) {
+                await switchCategory(selectedCategory)
+            }
         }
     }
 
-    private func load() async {
-        guard !isLoading else { return }
+    private var searchBar: some View {
+        NavigationLink {
+            SearchView()
+        } label: {
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.18))
+                    Text("搜索主播、房间或游戏")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemBackground), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color(red: 1.0, green: 0.78, blue: 0.25).opacity(0.9), lineWidth: 1.5)
+                )
+
+                Image(systemName: "gamecontroller")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Image(systemName: "calendar.badge.clock")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Image(systemName: "plus.circle")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+            }
+        }
+        .buttonStyle(.pressable)
+    }
+
+    private var chipBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                ForEach(chips, id: \.id) { chip in
+                    let active = selectedCategory == chip.id
+                    Button {
+                        guard selectedCategory != chip.id else { return }
+                        Haptic.selection()
+                        selectedCategory = chip.id
+                    } label: {
+                        VStack(spacing: 5) {
+                            Text(chip.title)
+                                .font(.system(size: active ? 16 : 15, weight: active ? .bold : .medium))
+                                .foregroundStyle(active ? Color.primary : Color.secondary)
+                            Capsule()
+                                .fill(active ? Theme.accent : Color.clear)
+                                .frame(width: 22, height: 3)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isLoading && rooms.isEmpty {
+            SkeletonRoomGrid()
+                .padding(.top, 4)
+        } else if let errorMessage, rooms.isEmpty {
+            ErrorPlaceholder(message: errorMessage) {
+                await load(category: selectedCategory)
+            }
+            .padding(.top, 36)
+        } else if rooms.isEmpty {
+            ContentUnavailableView(
+                "暂无直播",
+                systemImage: "tv.slash",
+                description: Text("换个分区看看吧")
+            )
+            .padding(.top, 36)
+        } else {
+            if let errorMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("刷新失败：\(errorMessage)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("重试") {
+                        Task { await load(category: selectedCategory) }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                }
+                .padding(.horizontal, 14)
+            }
+
+            LazyVGrid(columns: columns, spacing: 14) {
+                ForEach(rooms) { room in
+                    NavigationLink(value: room) {
+                        RoomCardView(room: room)
+                    }
+                    .buttonStyle(.pressable)
+                    .onAppear {
+                        if room.id == rooms.last?.id {
+                            Task { await loadMore(category: selectedCategory) }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+
+            footer
+        }
+    }
+
+    @ViewBuilder
+    private var footer: some View {
+        if isLoadingMore {
+            ProgressView()
+                .padding(.vertical, 12)
+        } else if hasMoreMap[selectedCategory] == false {
+            Text("没有更多了")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.vertical, 12)
+        } else {
+            Color.clear
+                .frame(height: 12)
+        }
+    }
+
+    private func switchCategory(_ category: String) async {
+        errorMessage = nil
+        if let cached = cache[category] {
+            requestToken += 1
+            isLoading = false
+            rooms = cached
+            if hasMoreMap[category] == nil {
+                hasMoreMap[category] = true
+            }
+            return
+        }
+        rooms = []
+        await load(category: category)
+    }
+
+    private func load(category: String) async {
+        requestToken += 1
+        let token = requestToken
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if token == requestToken { isLoading = false }
+        }
+        let gameId: String? = category == "recommend" ? nil : category
         do {
-            let result = try await HuyaAPI.rooms(gameId: nil, page: 1)
+            let result = try await HuyaAPI.rooms(gameId: gameId, page: 1)
+            guard token == requestToken else { return }
             rooms = result
-            page = 1
-            hasMore = !result.isEmpty
+            cache[category] = result
+            pageMap[category] = 1
+            hasMoreMap[category] = !result.isEmpty
         } catch {
+            guard token == requestToken else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    private func loadMore() async {
-        guard hasMore, !isLoading, !isLoadingMore else { return }
+    private func loadMore(category: String) async {
+        guard category == selectedCategory,
+              hasMoreMap[category] ?? true,
+              !isLoading,
+              !isLoadingMore,
+              !rooms.isEmpty
+        else {
+            return
+        }
         isLoadingMore = true
         defer { isLoadingMore = false }
+        let nextPage = (pageMap[category] ?? 1) + 1
+        let gameId: String? = category == "recommend" ? nil : category
         do {
-            let next = try await HuyaAPI.rooms(gameId: nil, page: page + 1)
+            let next = try await HuyaAPI.rooms(gameId: gameId, page: nextPage)
+            guard category == selectedCategory else { return }
             if next.isEmpty {
-                hasMore = false
+                hasMoreMap[category] = false
                 return
             }
             var seen = Set(rooms.map(\.roomId))
             let appended = next.filter { seen.insert($0.roomId).inserted }
             rooms.append(contentsOf: appended)
-            page += 1
+            cache[category] = rooms
+            pageMap[category] = nextPage
+            if appended.isEmpty {
+                hasMoreMap[category] = false
+            }
         } catch {
-            hasMore = false
+            hasMoreMap[category] = false
         }
     }
 }
@@ -116,6 +289,7 @@ struct CategoryListView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(isEditing ? "完成" : "编辑") {
+                        Haptic.light()
                         isEditing.toggle()
                     }
                 }
@@ -170,7 +344,7 @@ struct CategoryListView: View {
                         } label: {
                             AreaTileView(area: area)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressable)
                     }
                 }
             }
@@ -182,17 +356,9 @@ struct CategoryListView: View {
         let isFirst = index == 0
         let isLast = index == settings.pinnedAreas.count - 1
         return HStack(spacing: 12) {
-            AsyncImage(url: URL(string: area.pic)) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    Image(systemName: "gamecontroller")
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .frame(width: 40, height: 40)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            RemoteImage(url: URL(string: area.pic), placeholderSymbol: "gamecontroller", maxPixel: 160)
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             Text(area.name)
                 .font(.subheadline)
@@ -237,7 +403,7 @@ struct CategoryListView: View {
                     } label: {
                         CategoryCardView(category: category)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressable)
                 }
             }
         }
@@ -248,10 +414,12 @@ struct CategoryListView: View {
         let target = index + offset
         guard settings.pinnedAreas.indices.contains(target) else { return }
         settings.pinnedAreas.swapAt(index, target)
+        Haptic.light()
     }
 
     private func remove(_ area: HuyaArea) {
         settings.pinnedAreas.removeAll { $0.id == area.id }
+        Haptic.light()
     }
 
     private func load() async {
@@ -330,6 +498,7 @@ struct AreaPickerView: View {
     }
 
     private func toggle(_ area: HuyaArea) {
+        Haptic.selection()
         if let index = settings.pinnedAreas.firstIndex(where: { $0.id == area.id }) {
             settings.pinnedAreas.remove(at: index)
         } else {
@@ -393,19 +562,10 @@ struct AreaTileView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            AsyncImage(url: URL(string: area.pic)) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    Image(systemName: "gamecontroller")
-                        .font(.title3)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .frame(width: 64, height: 64)
-            .background(Color(.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            RemoteImage(url: URL(string: area.pic), placeholderSymbol: "gamecontroller", maxPixel: 200)
+                .frame(width: 64, height: 64)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             Text(area.name)
                 .font(.footnote)
@@ -429,7 +589,7 @@ struct AreaListView: View {
                     } label: {
                         AreaTileView(area: area)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressable)
                 }
             }
             .padding(16)

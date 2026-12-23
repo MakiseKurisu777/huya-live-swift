@@ -46,6 +46,22 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    enum VideoDisplayMode: String, CaseIterable, Identifiable {
+        case fit
+        case fill
+        case stretch
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .fit: return "默认"
+            case .fill: return "放大"
+            case .stretch: return "拉伸"
+            }
+        }
+    }
+
     @Published var qualityStrategy: QualityStrategy = .highest
     @Published var linePreference: LinePreference = .auto
     @Published var autoRetry = true
@@ -59,6 +75,15 @@ final class AppSettings: ObservableObject {
     @Published var pinnedAreas: [HuyaArea] = []
     /// 是否已经初始化过「我的分区」，避免用户清空后又被默认填充。
     @Published var pinnedInitialized = false
+    /// 画中画 / 后台播放相关。
+    @Published var autoPiPInBackground = true
+    @Published var autoPiPOnLeaveRoom = false
+    @Published var keepPlayingInBackground = true
+    @Published var videoDisplayMode: VideoDisplayMode = .fit
+    /// 横向滚动弹幕浮层（与弹幕信息流分开的开关）。
+    @Published var danmakuOverlayEnabled = true
+    /// 定时关闭播放，0 表示未开启。
+    @Published var sleepMinutes = 0
 
     private let store = UserDefaults.standard
 
@@ -74,6 +99,12 @@ final class AppSettings: ObservableObject {
         static let lastQualityBitRate = "settings.lastQualityBitRate"
         static let pinnedAreas = "settings.pinnedAreas"
         static let pinnedInitialized = "settings.pinnedInitialized"
+        static let autoPiPInBackground = "settings.autoPiPInBackground"
+        static let autoPiPOnLeaveRoom = "settings.autoPiPOnLeaveRoom"
+        static let keepPlayingInBackground = "settings.keepPlayingInBackground"
+        static let videoDisplayMode = "settings.videoDisplayMode"
+        static let danmakuOverlayEnabled = "settings.danmakuOverlayEnabled"
+        static let sleepMinutes = "settings.sleepMinutes"
     }
 
     /// 供 SwiftUI 属性初始化器在非隔离上下文里构造，值由 restore 读取。
@@ -110,6 +141,23 @@ final class AppSettings: ObservableObject {
             pinnedAreas = areas
         }
         pinnedInitialized = store.bool(forKey: Keys.pinnedInitialized)
+        if store.object(forKey: Keys.autoPiPInBackground) != nil {
+            autoPiPInBackground = store.bool(forKey: Keys.autoPiPInBackground)
+        }
+        if store.object(forKey: Keys.autoPiPOnLeaveRoom) != nil {
+            autoPiPOnLeaveRoom = store.bool(forKey: Keys.autoPiPOnLeaveRoom)
+        }
+        if store.object(forKey: Keys.keepPlayingInBackground) != nil {
+            keepPlayingInBackground = store.bool(forKey: Keys.keepPlayingInBackground)
+        }
+        if let raw = store.string(forKey: Keys.videoDisplayMode),
+           let value = VideoDisplayMode(rawValue: raw) {
+            videoDisplayMode = value
+        }
+        if store.object(forKey: Keys.danmakuOverlayEnabled) != nil {
+            danmakuOverlayEnabled = store.bool(forKey: Keys.danmakuOverlayEnabled)
+        }
+        sleepMinutes = store.integer(forKey: Keys.sleepMinutes)
     }
 
     func save() {
@@ -126,6 +174,12 @@ final class AppSettings: ObservableObject {
             store.set(data, forKey: Keys.pinnedAreas)
         }
         store.set(pinnedInitialized, forKey: Keys.pinnedInitialized)
+        store.set(autoPiPInBackground, forKey: Keys.autoPiPInBackground)
+        store.set(autoPiPOnLeaveRoom, forKey: Keys.autoPiPOnLeaveRoom)
+        store.set(keepPlayingInBackground, forKey: Keys.keepPlayingInBackground)
+        store.set(videoDisplayMode.rawValue, forKey: Keys.videoDisplayMode)
+        store.set(danmakuOverlayEnabled, forKey: Keys.danmakuOverlayEnabled)
+        store.set(sleepMinutes, forKey: Keys.sleepMinutes)
     }
 
     /// 解析后的弹幕屏蔽词。

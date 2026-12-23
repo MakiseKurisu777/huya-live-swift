@@ -108,6 +108,8 @@ struct HuyaDanmakuMessage: Identifiable, Equatable {
         case gift(giftName: String)
         /// 系统类消息（贵族进场等）。
         case system
+        /// 开播 / 下播类通知。
+        case notice(String)
     }
 
     let id: UUID
@@ -115,12 +117,34 @@ struct HuyaDanmakuMessage: Identifiable, Equatable {
     let userName: String
     let content: String
     let colorHex: UInt32?
+    let userUid: Int64
+    let isOwn: Bool
 
-    init(kind: Kind, userName: String, content: String, colorHex: UInt32? = nil) {
+    init(
+        kind: Kind,
+        userName: String,
+        content: String,
+        colorHex: UInt32? = nil,
+        userUid: Int64 = 0,
+        isOwn: Bool = false
+    ) {
         self.id = UUID()
         self.kind = kind
         self.userName = userName
         self.content = content
         self.colorHex = colorHex
+        self.userUid = userUid
+        self.isOwn = isOwn
     }
+}
+
+/// 发送弹幕失败的原因，直接展示给用户。
+struct HuyaSendError: LocalizedError {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    var errorDescription: String? { message }
 }

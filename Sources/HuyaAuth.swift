@@ -12,11 +12,14 @@ final class HuyaAuth: ObservableObject {
     @Published private(set) var nickname: String = ""
     @Published private(set) var uid: Int64 = 0
     @Published private(set) var anonymousUid: Int64 = 0
+    /// 弹幕协议里的设备标识（32 位小写十六进制），首次启动生成并持久化。
+    @Published private(set) var viewerGuid: String = ""
 
     private let store = UserDefaults.standard
     private let cookieKey = "huya.cookie"
     private let uidKey = "huya.uid"
     private let nickKey = "huya.nickname"
+    private let guidKey = "huya.guid"
 
     /// 供 SwiftUI 属性初始化器在非隔离上下文里构造，登录态由 restore 读取。
     nonisolated init() {}
@@ -29,11 +32,41 @@ final class HuyaAuth: ObservableObject {
         return anonymousUid
     }
 
+    /// 是否拿到可发言的登录会话（虎牙发弹幕要求 `udb_biztoken`）。
+    var hasSendSession: Bool {
+        guard isLoggedIn else { return false }
+        return !cookieValue("udb_biztoken").isEmpty
+    }
+
+    /// 弹幕服务使用的观众身份。
+    var viewer: HuyaViewer {
+        HuyaViewer(uid: uid, guid: viewerGuid, cookie: cookie, canSend: hasSendSession)
+    }
+
+    /// 从 Cookie 串里取某个键的值。
+    func cookieValue(_ name: String) -> String {
+        let prefix = name + "="
+        for part in cookie.split(separator: ";") {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            if item.hasPrefix(prefix) {
+                return String(item.dropFirst(prefix.count))
+            }
+        }
+        return ""
+    }
+
     /// 从本地恢复登录态。
     func restore() {
         cookie = store.string(forKey: cookieKey) ?? ""
         uid = Int64(store.string(forKey: uidKey) ?? "") ?? 0
         nickname = store.string(forKey: nickKey) ?? ""
+        if let saved = store.string(forKey: guidKey), saved.count == 32 {
+            viewerGuid = saved
+        } else {
+            let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            viewerGuid = generated
+            store.set(generated, forKey: guidKey)
+        }
     }
 
     /// 取得匿名观众身份。失败时保持为 0，签名会回退到本地兜底 uid。

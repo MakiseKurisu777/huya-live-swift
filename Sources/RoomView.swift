@@ -11,337 +11,875 @@ enum OrientationManager {
     }
 }
 
-/// 全屏播放器：复用同一个 AVPlayer，播放不中断，并强制横屏。
-private struct FullscreenPlayerView: View {
-    let player: AVPlayer?
-    @ObservedObject var danmaku: HuyaDanmaku
-    @EnvironmentObject private var settings: AppSettings
-    @Environment(\.dismiss) private var dismiss
+/// 视频画面上的半透明圆形按钮。
+struct PlayerGlassButton: View {
+    let icon: String
+    var size: CGFloat = 34
+    var tint: Color = .white
+    let action: () -> Void
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.ignoresSafeArea()
-
-            if let player {
-                PlayerContainer(player: player)
-                    .ignoresSafeArea()
-            }
-
-            if settings.danmakuEnabled {
-                DanmakuOverlayView(danmaku: danmaku)
-            }
-
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .padding(12)
-                    .background(.black.opacity(0.45), in: Circle())
-            }
-            .padding(16)
+        Button {
+            Haptic.light()
+            action()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: size, height: size)
+                .background(.black.opacity(0.4), in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 0.8))
         }
-        .onAppear { OrientationManager.force(.landscape) }
-        .onDisappear { OrientationManager.force(.portrait) }
+        .buttonStyle(.pressable)
     }
 }
 
-/// 直播间。播放器使用 AVKit 系统控件；弹幕、画质与全屏放在播放器下方的控制条里，
-/// 不覆盖系统控件。主播未开播时改为展示主播主页与回放。
+/// 相关推荐里的紧凑卡片。
+struct CompactRoomCard: View {
+    let room: HuyaRoom
+
+    private var imageURL: URL? {
+        let raw = room.cover.isEmpty ? room.avatar : room.cover
+        return raw.isEmpty ? nil : URL(string: raw)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            RemoteImage(
+                url: imageURL,
+                placeholderSymbol: room.cover.isEmpty ? "person.crop.square" : "photo",
+                maxPixel: 480
+            )
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .frame(width: 160)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .bottomTrailing) {
+                if !room.popularity.isEmpty {
+                    Text(room.popularity)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(5)
+                }
+            }
+
+            Text(room.title.isEmpty ? room.nick : room.title)
+                .font(.caption.weight(.medium))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(width: 160, alignment: .leading)
+
+            Text(room.nick)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: 160, alignment: .leading)
+        }
+        .frame(width: 160)
+    }
+}
+
+/// 直播间。竖屏沉浸式播放器 + 顶部主播栏 + 弹幕信息流 + 底部发弹幕，
+/// 横屏全屏覆盖支持发弹幕、锁定、弹幕设置、重新加载、画质线路与视频设置。
 struct RoomView: View {
     let room: HuyaRoom
     @EnvironmentObject private var auth: HuyaAuth
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var store: LocalStore
-    @StateObject private var player = PlayerModel()
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+
+    @StateObject private var player = LivePlayerModel()
     @StateObject private var danmaku = HuyaDanmaku()
+
     @State private var detail: HuyaRoomDetail?
     @State private var qualities: [HuyaQuality] = []
     @State private var selectedQuality: HuyaQuality?
+    @State private var selectedLine: HuyaLine?
+    @State private var manualLineType: String?
     @State private var isLoading = true
+    @State private var isSwitchingStream = false
     @State private var errorMessage: String?
-    @State private var popularity: String = ""
-    @State private var showSettings = false
+    @State private var popularity = ""
     @State private var showFullscreen = false
-    @State private var copied = false
+    @State private var showQualitySheet = false
+    @State private var showDanmakuSheet = false
+    @State private var showVideoSheet = false
+    @State private var showLogin = false
+    @State private var draft = ""
+    @State private var isSending = false
+    @State private var exitWithPiP = false
+    @State private var wasPlayingBeforeBackground = false
     @State private var pollTask: Task<Void, Never>?
+    @State private var sleepTask: Task<Void, Never>?
+    @State private var switchTask: Task<Void, Never>?
+    @FocusState private var composerFocused: Bool
 
     var body: some View {
         GeometryReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let detail, !detail.isLiving {
-                        ProfileView(detail: detail)
-                    } else {
-                        playerSection(height: playerHeight(for: proxy.size))
-                        controlBar
-                        anchorSection
-                        recommendSection
-                    }
+            ZStack {
+                Color(.systemBackground).ignoresSafeArea()
+                if let detail, !detail.isLiving {
+                    offlineContent(detail: detail)
+                } else {
+                    liveContent(size: proxy.size)
+                }
+
+                if isLoading && detail == nil {
+                    ProgressView("正在进入直播间…")
+                        .font(.footnote)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else if let errorMessage, detail == nil {
+                    ErrorPlaceholder(message: errorMessage) { await prepare() }
                 }
             }
         }
-        .navigationTitle(room.nick)
-        .navigationBarTitleDisplayMode(.inline)
-        .overlay {
-            if isLoading {
-                ProgressView()
-            } else if let errorMessage {
-                ErrorPlaceholder(message: errorMessage) { await prepare() }
-            }
-        }
+        .toolbar(.hidden, for: .navigationBar)
         .task { await prepare() }
-        .onDisappear {
-            pollTask?.cancel()
-            player.stop()
-            danmaku.stop()
-        }
+        .onDisappear { handleDisappear() }
         .onChange(of: danmaku.popularity) { _, value in
-            if let value { popularity = "\(value)" }
+            guard let value else { return }
+            popularity = Self.formatPopularity(value)
         }
-        .sheet(isPresented: $showSettings) {
-            settingsSheet
+        .onChange(of: scenePhase) { _, phase in
+            handleScenePhase(phase)
         }
-        .fullScreenCover(isPresented: $showFullscreen) {
-            FullscreenPlayerView(player: player.player, danmaku: danmaku)
+        .onChange(of: auth.cookie) { _, _ in
+            restartDanmakuIfNeeded()
+        }
+        .onChange(of: settings.autoRetry) { _, enabled in
+            player.autoRetryEnabled = enabled
+        }
+        .onChange(of: settings.sleepMinutes) { _, minutes in
+            scheduleSleep(minutes)
+        }
+        .sheet(isPresented: $showQualitySheet) { qualitySheet }
+        .sheet(isPresented: $showDanmakuSheet) { danmakuSheet }
+        .sheet(isPresented: $showVideoSheet) { videoSheet }
+        .sheet(isPresented: $showLogin) {
+            LoginView()
+                .environmentObject(auth)
                 .environmentObject(settings)
+                .environmentObject(store)
+                .environmentObject(toast)
         }
+        .fullScreenCover(isPresented: $showFullscreen) { fullscreenCover }
     }
 
-    private func playerHeight(for size: CGSize) -> CGFloat {
-        let byWidth = size.width * 9 / 16
-        return max(180, min(byWidth, size.height * 0.5))
-    }
+    // MARK: - 竖屏布局
 
-    private func playerSection(height: CGFloat) -> some View {
-        ZStack {
-            PlayerView(player: player)
-                .frame(height: height)
-
-            if settings.danmakuEnabled {
-                DanmakuOverlayView(danmaku: danmaku)
+    private func liveContent(size: CGSize) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                portraitPlayer(width: size.width)
+                infoSection
+                if let notice = detail?.notice, !notice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    noticeCard(notice)
+                }
+                danmakuSection(height: danmakuHeight(for: size))
+                recommendSection
             }
         }
-        .background(.black)
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom, spacing: 0) { composerBar }
+        .background(Color(.systemBackground))
     }
 
-    /// 播放器下方的控制条：与系统播放控件分开，避免互相遮挡与手势冲突。
-    private var controlBar: some View {
+    private func danmakuHeight(for size: CGSize) -> CGFloat {
+        min(max(size.height * 0.36, 220), 340)
+    }
+
+    private func portraitPlayer(width: CGFloat) -> some View {
+        let height = width * 9.0 / 16.0
+        return ZStack {
+            Color.black
+            PlayerSurface(
+                model: player,
+                gravity: settings.videoDisplayMode.videoGravity,
+                autoPiP: autoPiPEnabled,
+                isActiveSurface: !showFullscreen
+            )
+            .frame(width: width, height: height)
+
+            if settings.danmakuEnabled && settings.danmakuOverlayEnabled {
+                DanmakuBulletOverlay(danmaku: danmaku)
+                    .frame(width: width, height: height)
+            }
+
+            if player.isBuffering {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.1)
+            }
+
+            if let failure = player.failure {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text(failure)
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        Haptic.light()
+                        player.retry()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Theme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                }
+                .padding(14)
+                .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 24)
+            }
+
+            VStack(spacing: 0) {
+                portraitHeader
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+                    .padding(.bottom, 22)
+                    .background(
+                        LinearGradient(
+                            colors: [.black.opacity(0.74), .black.opacity(0.32), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                Spacer(minLength: 0)
+                portraitControls
+                    .padding(.horizontal, 12)
+                    .padding(.top, 22)
+                    .padding(.bottom, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.72)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
+        }
+        .frame(width: width, height: height)
+        .clipped()
+        .background(Color.black.ignoresSafeArea(edges: .top))
+    }
+
+    private var portraitHeader: some View {
+        HStack(spacing: 8) {
+            PlayerGlassButton(icon: "chevron.left", size: 34) {
+                handleBack()
+            }
+
+            RemoteImage(
+                url: URL(string: displayAvatar),
+                placeholderSymbol: "person.crop.circle.fill",
+                maxPixel: 120
+            )
+            .frame(width: 34, height: 34)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(displayNick)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Image(systemName: "flame.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.2))
+                    Text(headerSubtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                toggleFollow()
+            } label: {
+                Text(isFollowing ? "已关注" : "关注")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isFollowing ? Color.white.opacity(0.88) : Color.black.opacity(0.82))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        isFollowing
+                            ? Color.white.opacity(0.22)
+                            : Color(red: 1.0, green: 0.84, blue: 0.23),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.pressable)
+
+            Button {
+                showQualitySheet = true
+                Haptic.light()
+            } label: {
+                HStack(spacing: 3) {
+                    Text(selectedQuality?.name ?? "画质")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.4), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.28), lineWidth: 0.8))
+            }
+            .buttonStyle(.pressable)
+
+            // 必须保留的全屏标识
+            PlayerGlassButton(icon: "arrow.up.left.and.arrow.down.right", size: 34) {
+                openFullscreen()
+            }
+        }
+    }
+
+    private var portraitControls: some View {
         HStack(spacing: 10) {
-            Button {
-                settings.danmakuEnabled.toggle()
-            } label: {
-                Label(settings.danmakuEnabled ? "弹幕开" : "弹幕关", systemImage: "text.bubble")
-                    .font(.footnote.weight(.medium))
+            PlayerGlassButton(icon: player.isPlaying ? "pause.fill" : "play.fill", size: 34) {
+                player.togglePlayPause()
             }
-            .buttonStyle(.bordered)
 
-            Button {
-                showSettings = true
-            } label: {
-                Label(selectedQuality?.name ?? "画质", systemImage: "slider.horizontal.3")
-                    .font(.footnote.weight(.medium))
+            PlayerGlassButton(icon: "arrow.clockwise", size: 34) {
+                reloadPlayer()
             }
-            .buttonStyle(.bordered)
+
+            PlayerGlassButton(
+                icon: settings.danmakuEnabled ? "text.bubble.fill" : "text.bubble",
+                size: 34,
+                tint: settings.danmakuEnabled ? Theme.accent : .white.opacity(0.8)
+            ) {
+                settings.danmakuEnabled.toggle()
+                Haptic.selection()
+                toast.show(
+                    settings.danmakuEnabled ? "弹幕已开启" : "弹幕已关闭",
+                    icon: "text.bubble",
+                    style: .info
+                )
+            }
 
             Spacer(minLength: 0)
 
             Button {
-                showFullscreen = true
+                showQualitySheet = true
+                Haptic.light()
             } label: {
-                Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-                    .font(.footnote.weight(.medium))
+                HStack(spacing: 4) {
+                    if isSwitchingStream {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption2)
+                    }
+                    Text(selectedQuality?.name ?? "画质")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(.black.opacity(0.44), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.8))
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.pressable)
+
+            if player.isPiPSupported {
+                PlayerGlassButton(icon: player.isPiPActive ? "pip.exit" : "pip.enter", size: 34) {
+                    togglePiP()
+                }
+            }
+
+            PlayerGlassButton(icon: "gearshape.fill", size: 34) {
+                showVideoSheet = true
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 
-    private var anchorSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let detail {
-                Text(detail.room.title)
-                    .font(.headline)
+    private var headerSubtitle: String {
+        if !popularity.isEmpty { return "热度 \(popularity)" }
+        let area = liveDetailRoom.areaName
+        return area.isEmpty ? "直播中" : area
+    }
 
-                HStack(spacing: 12) {
-                    AsyncImage(url: URL(string: detail.profile?.avatar ?? detail.room.avatar)) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().aspectRatio(contentMode: .fill)
-                        default:
-                            Image(systemName: "person.crop.circle.fill")
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .frame(width: 44, height: 44)
-                    .clipShape(Circle())
+    private var infoSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(liveDetailRoom.title.isEmpty ? "直播间 \(liveDetailRoom.roomId)" : liveDetailRoom.title)
+                .font(.headline)
+                .lineLimit(2)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(detail.profile?.nick ?? detail.room.nick)
-                            .font(.subheadline.weight(.medium))
-                        HStack(spacing: 6) {
-                            Text("房间号 \(detail.room.roomId)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if !popularity.isEmpty {
-                                Text("热度 \(popularity)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 0)
-
-                    followButton(detail)
+            HStack(spacing: 6) {
+                if !liveDetailRoom.areaName.isEmpty {
+                    tagPill(liveDetailRoom.areaName, icon: "gamecontroller")
                 }
+                tagPill("房间号 \(liveDetailRoom.roomId)", icon: "number")
+                Spacer(minLength: 0)
+            }
 
-                HStack(spacing: 16) {
-                    Button {
-                        store.toggleFavorite(detail.room)
-                    } label: {
-                        Label(
-                            store.isFavorite(detail.room.roomId) ? "已收藏" : "收藏",
-                            systemImage: store.isFavorite(detail.room.roomId) ? "star.fill" : "star"
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    actionButton(
+                        icon: isFavoriteRoom ? "star.fill" : "star",
+                        title: isFavoriteRoom ? "已收藏" : "收藏",
+                        highlighted: isFavoriteRoom
+                    ) {
+                        store.toggleFavorite(liveDetailRoom)
+                        Haptic.success()
+                        toast.show(
+                            store.isFavorite(liveDetailRoom.roomId) ? "已收藏直播间" : "已取消收藏",
+                            icon: "star.fill",
+                            style: .success
                         )
                     }
 
-                    if let shareURL = URL(string: "https://www.huya.com/\(detail.room.roomId)") {
-                        ShareLink(item: shareURL) {
-                            Label("分享", systemImage: "square.and.arrow.up")
+                    if let shareURL = URL(string: "https://www.huya.com/\(liveDetailRoom.roomId)") {
+                        ShareLink(
+                            item: shareURL,
+                            subject: Text(liveDetailRoom.title.isEmpty ? displayNick : liveDetailRoom.title),
+                            message: Text("\(displayNick) 的虎牙直播间")
+                        ) {
+                            actionLabel(icon: "square.and.arrow.up", title: "分享", highlighted: false)
                         }
+                        .buttonStyle(.pressable)
                     }
 
-                    Button {
-                        UIPasteboard.general.string = detail.room.roomId
-                        copied = true
-                    } label: {
-                        Label(copied ? "已复制" : "复制房间号", systemImage: "doc.on.doc")
+                    actionButton(icon: "doc.on.doc", title: "复制房间号", highlighted: false) {
+                        UIPasteboard.general.string = liveDetailRoom.roomId
+                        Haptic.light()
+                        toast.show("房间号已复制：\(liveDetailRoom.roomId)", icon: "doc.on.doc.fill", style: .success)
                     }
                 }
-                .font(.footnote)
-                .foregroundStyle(Theme.accent)
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
+        .background(Color(.systemBackground))
     }
 
-    private func followButton(_ detail: HuyaRoomDetail) -> some View {
-        let profile = detail.profile ?? HuyaProfile(
-            uid: detail.presenterUid,
-            nick: detail.room.nick,
-            avatar: detail.room.avatar,
-            roomId: detail.room.roomId
+    private func tagPill(_ text: String, icon: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .semibold))
+            Text(text)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(.secondarySystemFill), in: Capsule())
+    }
+
+    private func actionButton(icon: String, title: String, highlighted: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            actionLabel(icon: icon, title: title, highlighted: highlighted)
+        }
+        .buttonStyle(.pressable)
+    }
+
+    private func actionLabel(icon: String, title: String, highlighted: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption)
+            Text(title)
+                .font(.caption.weight(.medium))
+        }
+        .foregroundStyle(highlighted ? Theme.accent : Color(.label))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(
+            highlighted ? Theme.accent.opacity(0.12) : Color(.secondarySystemFill),
+            in: Capsule()
         )
-        let following = store.isFollowing(profile.uid)
-        return Button {
-            store.toggleFollow(profile)
-        } label: {
-            Text(following ? "已关注" : "关注")
-                .font(.subheadline.weight(.medium))
+    }
+
+    private func noticeCard(_ notice: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "megaphone.fill")
+                .font(.caption)
+                .foregroundStyle(Theme.accent)
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
+    }
+
+    private func danmakuSection(height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("弹幕")
+                    .font(.subheadline.weight(.semibold))
+                connectionBadge
+                Spacer()
+                Button {
+                    showDanmakuSheet = true
+                    Haptic.light()
+                } label: {
+                    Label("弹幕设置", systemImage: "textformat.size")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.pressable)
+            }
+            .padding(.horizontal, 14)
+
+            if settings.danmakuEnabled {
+                DanmakuFeedView(danmaku: danmaku)
+                    .frame(height: height)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
+                    )
+                    .padding(.horizontal, 14)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "text.bubble")
+                        .font(.title3)
+                        .foregroundStyle(.tertiary)
+                    Text("弹幕已关闭")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("开启弹幕") {
+                        settings.danmakuEnabled = true
+                        Haptic.selection()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: min(height, 150))
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(
-                    following ? Color(.systemGray5) : Theme.accent,
-                    in: Capsule()
-                )
-                .foregroundStyle(following ? Color.primary : Color.white)
+            }
+        }
+        .padding(.top, 2)
+        .padding(.bottom, 14)
+    }
+
+    private var connectionBadge: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(connectionColor)
+                .frame(width: 6, height: 6)
+            Text(connectionText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color(.secondarySystemFill), in: Capsule())
+    }
+
+    private var connectionColor: Color {
+        switch danmaku.connectionState {
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .idle: return .gray
         }
     }
 
+    private var connectionText: String {
+        switch danmaku.connectionState {
+        case .connected: return "已连接"
+        case .connecting: return "连接中"
+        case .reconnecting(let attempt): return "重连中(\(attempt))"
+        case .idle: return "未连接"
+        }
+    }
+
+    @ViewBuilder
     private var recommendSection: some View {
-        Group {
-            if let detail, !detail.recommends.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("相关推荐")
-                        .font(.headline)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: 12)], spacing: 14) {
-                        ForEach(detail.recommends) { item in
+        if let recommends = detail?.recommends, !recommends.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("相关推荐")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(recommends) { item in
                             NavigationLink {
                                 RoomView(room: item)
                             } label: {
-                                RoomCardView(room: item)
+                                CompactRoomCard(room: item)
+                            }
+                            .buttonStyle(.pressable)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+            .padding(.top, 2)
+            .padding(.bottom, 18)
+        }
+    }
+
+    private var composerBar: some View {
+        Group {
+            if auth.hasSendSession {
+                HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "text.bubble")
+                            .font(.caption)
+                            .foregroundStyle(composerFocused ? Theme.accent : .secondary)
+                        TextField("聊聊天（最多 30 字）", text: $draft)
+                            .font(.subheadline)
+                            .focused($composerFocused)
+                            .submitLabel(.send)
+                            .onSubmit { sendDanmaku() }
+                            .onChange(of: draft) { _, value in
+                                if value.count > 30 { draft = String(value.prefix(30)) }
+                            }
+                        if !draft.isEmpty {
+                            Text("\(draft.count)/30")
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(draft.count >= 30 ? Theme.accent : Color.secondary.opacity(0.6))
+                            Button {
+                                draft = ""
+                                Haptic.light()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.footnote)
+                                    .foregroundStyle(.tertiary)
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 24)
-            }
-        }
-    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(composerFocused ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
+                    )
 
-    private var settingsSheet: some View {
-        NavigationStack {
-            List {
-                Section("清晰度") {
-                    if qualities.isEmpty {
-                        Text("正在检测可用画质…")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(qualities) { quality in
-                            Button {
-                                select(quality)
-                            } label: {
-                                HStack {
-                                    Text(quality.name)
-                                    Spacer()
-                                    if quality.id == selectedQuality?.id {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Theme.accent)
-                                    }
-                                }
+                    Button {
+                        sendDanmaku()
+                    } label: {
+                        Group {
+                            if isSending {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            } else {
+                                Text("发送")
+                                    .font(.subheadline.weight(.semibold))
                             }
-                            .foregroundStyle(.primary)
                         }
+                        .foregroundStyle(.white)
+                        .frame(width: 58, height: 36)
+                        .background(canSubmit ? Theme.accent : Color(.systemGray3), in: Capsule())
                     }
+                    .buttonStyle(.pressable)
+                    .disabled(!canSubmit)
                 }
-
-                Section("弹幕") {
-                    Toggle("显示弹幕", isOn: $settings.danmakuEnabled)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("字号 \(Int(settings.danmakuFontSize))")
+            } else {
+                Button {
+                    Haptic.light()
+                    showLogin = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: auth.isLoggedIn ? "exclamationmark.shield" : "person.crop.circle.badge.plus")
                             .font(.subheadline)
-                        Slider(value: $settings.danmakuFontSize, in: 12...24, step: 1)
+                        Text(auth.isLoggedIn ? "当前登录状态无法发弹幕，点击重新登录" : "登录虎牙账号后参与互动、发弹幕")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text("去登录")
+                            .font(.caption.weight(.semibold))
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("不透明度 \(Int(settings.danmakuOpacity * 100))%")
-                            .font(.subheadline)
-                        Slider(value: $settings.danmakuOpacity, in: 0.3...1, step: 0.05)
-                    }
-                    Stepper("最多显示 \(settings.danmakuMaxCount) 条", value: $settings.danmakuMaxCount, in: 1...20)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("屏蔽词（逗号分隔）")
-                            .font(.subheadline)
-                        TextField("例如：加群,广告", text: $settings.danmakuKeywordsText)
-                            .textFieldStyle(.roundedBorder)
-                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.accent, in: Capsule())
                 }
-            }
-            .navigationTitle("播放设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showSettings = false }
-                }
+                .buttonStyle(.pressable)
             }
         }
-        .presentationDetents([.medium, .large])
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider().opacity(0.4)
+        }
     }
 
-    private func select(_ quality: HuyaQuality) {
-        selectedQuality = quality
-        settings.lastQualityBitRate = quality.bitRate
-        showSettings = false
-        Task { await applyQuality(quality) }
+    private func offlineContent(detail: HuyaRoomDetail) -> some View {
+        ScrollView {
+            ProfileView(detail: detail)
+                .padding(.top, 44)
+        }
+        .overlay(alignment: .topLeading) {
+            HStack {
+                PlayerGlassButton(icon: "chevron.left", size: 36) {
+                    player.stop()
+                    danmaku.stop()
+                    dismiss()
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+        }
+    }
+
+    // MARK: - Sheets
+
+    private var qualitySheet: some View {
+        QualityLinePanel(
+            onClose: { showQualitySheet = false },
+            qualities: qualities,
+            selectedQuality: selectedQuality,
+            availableLineTypes: availableLineTypes,
+            actualLineType: selectedLine?.cdnType,
+            manualLineType: manualLineType,
+            isLoading: isSwitchingStream,
+            onSelectQuality: { quality in
+                showQualitySheet = false
+                switchStream(quality: quality)
+            },
+            onSelectLine: { type in
+                showQualitySheet = false
+                switchStream(quality: nil, lineType: type, updateManualLine: true)
+            }
+        )
+        .background(Theme.panelBackground.ignoresSafeArea())
+        .environment(\.colorScheme, .dark)
+        .presentationDetents([.height(360), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.panelBackground)
+    }
+
+    private var danmakuSheet: some View {
+        DanmakuSettingsView(onClose: { showDanmakuSheet = false })
+            .background(Theme.panelBackground.ignoresSafeArea())
+            .environment(\.colorScheme, .dark)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(Theme.panelBackground)
+    }
+
+    private var videoSheet: some View {
+        VideoSettingsView(onClose: { showVideoSheet = false })
+            .background(Theme.panelBackground.ignoresSafeArea())
+            .environment(\.colorScheme, .dark)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(Theme.panelBackground)
+    }
+
+    private var fullscreenCover: some View {
+        FullscreenRoomView(
+            room: detail?.room ?? room,
+            detail: detail,
+            player: player,
+            danmaku: danmaku,
+            qualities: qualities,
+            selectedQuality: selectedQuality,
+            availableLineTypes: availableLineTypes,
+            actualLineType: selectedLine?.cdnType,
+            manualLineType: manualLineType,
+            isSwitchingStream: isSwitchingStream,
+            isFollowing: isFollowing,
+            onSelectQuality: { quality in
+                switchStream(quality: quality)
+            },
+            onSelectLine: { type in
+                switchStream(quality: nil, lineType: type, updateManualLine: true)
+            },
+            onReload: { reloadPlayer() },
+            onFollow: { toggleFollow() }
+        )
+        .environmentObject(auth)
+        .environmentObject(settings)
+        .environmentObject(store)
+        .environmentObject(toast)
+    }
+
+    // MARK: - 数据与播放
+
+    private var liveDetailRoom: HuyaRoom {
+        detail?.room ?? room
+    }
+
+    private var displayNick: String {
+        let value = detail?.profile?.nick ?? detail?.room.nick ?? room.nick
+        return value.isEmpty ? "主播" : value
+    }
+
+    private var displayAvatar: String {
+        detail?.profile?.avatar ?? detail?.room.avatar ?? room.avatar
+    }
+
+    private var followProfile: HuyaProfile {
+        if let profile = detail?.profile { return profile }
+        return HuyaProfile(
+            uid: detail?.presenterUid ?? 0,
+            nick: displayNick,
+            avatar: displayAvatar,
+            roomId: liveDetailRoom.roomId
+        )
+    }
+
+    private var isFollowing: Bool {
+        store.isFollowing(followProfile.uid)
+    }
+
+    private var isFavoriteRoom: Bool {
+        store.isFavorite(liveDetailRoom.roomId)
+    }
+
+    private var autoPiPEnabled: Bool {
+        settings.keepPlayingInBackground && settings.autoPiPInBackground
+    }
+
+    private var canSubmit: Bool {
+        auth.hasSendSession && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSending
+    }
+
+    private var currentLineOrder: [String] {
+        if let manual = manualLineType {
+            return [manual] + settings.linePreference.order.filter { $0 != manual }
+        }
+        return settings.linePreference.order
+    }
+
+    private var availableLineTypes: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for line in detail?.lines ?? [] {
+            let type = line.cdnType.isEmpty ? "默认" : line.cdnType
+            if seen.insert(type).inserted {
+                result.append(type)
+            }
+        }
+        return result
     }
 
     private func prepare() async {
@@ -355,22 +893,24 @@ struct RoomView: View {
             popularity = loaded.room.popularity
             store.recordHistory(loaded.room)
 
-            // 未开播：交给主播主页展示资料与回放。
             guard loaded.isLiving else { return }
             guard !loaded.lines.isEmpty else { throw HuyaError.noPlayback }
 
             let viewerUid = auth.viewerUid
-            let order = settings.linePreference.order
+            let order = currentLineOrder
             let initial = settings.pickQuality(from: loaded.qualities) ?? HuyaQuality(bitRate: 0, name: "原画")
             let resolved = try await HuyaPlayURL.resolve(
                 lines: loaded.lines,
                 quality: initial,
                 viewerUid: viewerUid,
-                lineOrder: order
+                lineOrder: order,
+                refresh: true
             )
 
             selectedQuality = initial
+            selectedLine = resolved.line
             qualities = [initial]
+            player.autoRetryEnabled = settings.autoRetry
             startPlayback(
                 resolved.url,
                 detail: loaded,
@@ -378,12 +918,11 @@ struct RoomView: View {
                 viewerUid: viewerUid,
                 lineOrder: order
             )
-            danmaku.start(topSid: loaded.topSid, presenterUid: loaded.presenterUid)
+            startDanmaku(for: loaded)
             startPolling(roomId: room.roomId)
+            scheduleSleep(settings.sleepMinutes)
 
-            // 画面已经出来，立即收起加载圈；其余档位放到后台实测，不阻塞界面。
-            isLoading = false
-
+            // 画面已出来，其余画质后台并发校验，不阻塞首帧。
             let lines = loaded.lines
             let allQualities = loaded.qualities
             let preferred = resolved.line
@@ -395,8 +934,13 @@ struct RoomView: View {
                     preferred: preferred,
                     lineOrder: order
                 )
+                guard !Task.isCancelled else { return }
                 if !verified.isEmpty {
-                    qualities = verified
+                    if verified.contains(where: { $0.bitRate == initial.bitRate }) {
+                        qualities = verified
+                    } else {
+                        qualities = [initial] + verified
+                    }
                 }
             }
         } catch {
@@ -404,7 +948,126 @@ struct RoomView: View {
         }
     }
 
-    /// 每 30 秒重拉一次房间详情：刷新热度，并在下播时切到主播主页。
+    private func startDanmaku(for detail: HuyaRoomDetail) {
+        let anchorUid = detail.presenterUid > 0 ? detail.presenterUid : detail.topSid
+        let topSid = detail.topSid > 0 ? detail.topSid : anchorUid
+        let presenterUid = detail.presenterUid > 0 ? detail.presenterUid : anchorUid
+        danmaku.start(
+            anchorUid: anchorUid,
+            topSid: topSid,
+            subSid: detail.subSid,
+            presenterUid: presenterUid,
+            viewer: auth.viewer
+        )
+    }
+
+    private func restartDanmakuIfNeeded() {
+        guard let detail, detail.isLiving else { return }
+        startDanmaku(for: detail)
+        if auth.hasSendSession {
+            toast.show("登录成功，现在可以发弹幕了", icon: "checkmark.circle.fill", style: .success)
+        }
+    }
+
+    private func startPlayback(
+        _ url: URL,
+        detail: HuyaRoomDetail,
+        quality: HuyaQuality,
+        viewerUid: Int64,
+        lineOrder: [String]
+    ) {
+        player.autoRetryEnabled = settings.autoRetry
+        player.retryHandler = {
+            guard let again = try? await HuyaPlayURL.resolve(
+                lines: detail.lines,
+                quality: quality,
+                viewerUid: viewerUid,
+                lineOrder: lineOrder,
+                refresh: true
+            ) else {
+                return nil
+            }
+            return again.url
+        }
+        player.play(url)
+    }
+
+    private func switchStream(
+        quality: HuyaQuality?,
+        lineType: String? = nil,
+        updateManualLine: Bool = false,
+        isReload: Bool = false
+    ) {
+        guard let detail, detail.isLiving else { return }
+        guard let targetQuality = quality ?? selectedQuality else { return }
+        if updateManualLine {
+            manualLineType = lineType
+        }
+        let order = currentLineOrder
+        let preferred = lineType.flatMap { type in
+            detail.lines.first { $0.cdnType == type }
+        }
+        let viewerUid = auth.viewerUid
+        let lines = detail.lines
+        switchTask?.cancel()
+        isSwitchingStream = true
+        switchTask = Task {
+            do {
+                let resolved = try await HuyaPlayURL.resolve(
+                    lines: lines,
+                    quality: targetQuality,
+                    viewerUid: viewerUid,
+                    preferred: preferred,
+                    lineOrder: order,
+                    refresh: true
+                )
+                guard !Task.isCancelled else { return }
+                selectedQuality = targetQuality
+                selectedLine = resolved.line
+                settings.lastQualityBitRate = targetQuality.bitRate
+                startPlayback(
+                    resolved.url,
+                    detail: detail,
+                    quality: targetQuality,
+                    viewerUid: viewerUid,
+                    lineOrder: order
+                )
+                if isReload {
+                    toast.show("已重新加载 · \(targetQuality.name) / \(resolved.line.cdnType)", icon: "arrow.clockwise", style: .info)
+                } else if updateManualLine {
+                    if let wanted = lineType {
+                        if resolved.line.cdnType == wanted {
+                            toast.show("已切换到 \(wanted) 线路 · \(targetQuality.name)", icon: "checkmark.circle.fill", style: .success)
+                        } else {
+                            toast.show("\(wanted) 线路暂不可用，已回退到 \(resolved.line.cdnType) 线路", icon: "arrow.triangle.swap", style: .info)
+                        }
+                    } else {
+                        toast.show("已恢复自动线路（当前 \(resolved.line.cdnType)）", icon: "arrow.triangle.swap", style: .info)
+                    }
+                } else {
+                    toast.show("已切换到 \(targetQuality.name)", icon: "checkmark.circle.fill", style: .success)
+                }
+                Haptic.success()
+            } catch {
+                guard !Task.isCancelled else { return }
+                toast.show("切换失败：\(error.localizedDescription)", icon: "exclamationmark.triangle.fill", style: .error)
+                Haptic.error()
+            }
+            if !Task.isCancelled {
+                isSwitchingStream = false
+            }
+        }
+    }
+
+    private func reloadPlayer() {
+        Haptic.light()
+        if selectedQuality != nil {
+            switchStream(quality: selectedQuality, isReload: true)
+        } else if detail != nil {
+            Task { await prepare() }
+        }
+    }
+
     private func startPolling(roomId: String) {
         pollTask?.cancel()
         pollTask = Task {
@@ -416,6 +1079,7 @@ struct RoomView: View {
                     detail = refreshed
                     player.stop()
                     danmaku.stop()
+                    toast.show("主播已下播", icon: "moon.zzz.fill", style: .info)
                     return
                 }
                 popularity = refreshed.room.popularity
@@ -423,51 +1087,789 @@ struct RoomView: View {
         }
     }
 
-    private func applyQuality(_ quality: HuyaQuality) async {
-        guard let detail else { return }
-        let viewerUid = auth.viewerUid
-        let order = settings.linePreference.order
-        do {
-            let resolved = try await HuyaPlayURL.resolve(
-                lines: detail.lines,
-                quality: quality,
-                viewerUid: viewerUid,
-                lineOrder: order
-            )
-            startPlayback(
-                resolved.url,
-                detail: detail,
-                quality: quality,
-                viewerUid: viewerUid,
-                lineOrder: order
-            )
-        } catch {
-            errorMessage = error.localizedDescription
+    private func scheduleSleep(_ minutes: Int) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        guard minutes > 0 else { return }
+        let nanoseconds = UInt64(minutes) * 60 * 1_000_000_000
+        sleepTask = Task {
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            player.player?.pause()
+            Haptic.success()
+            toast.show("已按定时关闭播放", icon: "moon.zzz.fill", style: .info)
+            if settings.sleepMinutes != 0 {
+                settings.sleepMinutes = 0
+            }
         }
     }
 
-    private func startPlayback(
-        _ url: URL,
-        detail: HuyaRoomDetail,
-        quality: HuyaQuality,
-        viewerUid: Int64,
-        lineOrder: [String]
-    ) {
-        if settings.autoRetry {
-            player.retryHandler = {
-                guard let again = try? await HuyaPlayURL.resolve(
-                    lines: detail.lines,
-                    quality: quality,
-                    viewerUid: viewerUid,
-                    lineOrder: lineOrder
-                ) else {
-                    return nil
+    // MARK: - 交互
+
+    private func toggleFollow() {
+        let profile = followProfile
+        guard profile.uid > 0 else {
+            toast.show("主播信息加载中，请稍后再试", icon: "hourglass", style: .info)
+            return
+        }
+        store.toggleFollow(profile)
+        let following = store.isFollowing(profile.uid)
+        Haptic.success()
+        toast.show(
+            following ? "已关注 \(profile.nick)" : "已取消关注 \(profile.nick)",
+            icon: following ? "heart.fill" : "heart",
+            style: .success
+        )
+    }
+
+    private func sendDanmaku() {
+        let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty, !isSending else { return }
+        guard auth.hasSendSession else {
+            toast.show("登录状态无法发弹幕，请重新登录", icon: "person.crop.circle.badge.exclamationmark", style: .error)
+            showLogin = true
+            return
+        }
+        isSending = true
+        Haptic.light()
+        Task {
+            do {
+                try await danmaku.send(content, senderName: auth.nickname)
+                draft = ""
+                Haptic.success()
+                toast.show("弹幕已发送", icon: "paperplane.fill", style: .success)
+            } catch {
+                Haptic.error()
+                toast.show(error.localizedDescription, icon: "exclamationmark.triangle.fill", style: .error)
+            }
+            isSending = false
+        }
+    }
+
+    private func openFullscreen() {
+        Haptic.medium()
+        composerFocused = false
+        showFullscreen = true
+    }
+
+    private func togglePiP() {
+        if player.isPiPActive {
+            player.stopPiP()
+            Haptic.light()
+            return
+        }
+        guard player.isPiPSupported else {
+            toast.show("当前设备不支持画中画", icon: "pip.exit", style: .error)
+            return
+        }
+        if player.startPiP() {
+            PlaybackKeeper.shared.model = player
+            PlaybackKeeper.shared.room = detail?.room ?? room
+            PlaybackKeeper.shared.needsReopen = false
+            Haptic.light()
+            toast.show("已进入画中画，可返回桌面继续观看", icon: "pip.enter", style: .info)
+        } else {
+            toast.show("画面尚未准备好，请稍后再试", icon: "pip.exit", style: .error)
+        }
+    }
+
+    private func handleBack() {
+        composerFocused = false
+        if settings.autoPiPOnLeaveRoom && !player.isPiPActive && player.isReady && player.isPiPSupported {
+            if player.startPiP() {
+                armExitPiP()
+                exitWithPiP = true
+                Haptic.light()
+                dismiss()
+                return
+            }
+        }
+        if player.isPiPActive {
+            armExitPiP()
+            exitWithPiP = true
+            Haptic.light()
+            dismiss()
+            return
+        }
+        player.stop()
+        danmaku.stop()
+        dismiss()
+    }
+
+    private func armExitPiP() {
+        PlaybackKeeper.shared.model = player
+        PlaybackKeeper.shared.room = detail?.room ?? room
+        PlaybackKeeper.shared.needsReopen = true
+        player.stopPlaybackWhenPiPStops = true
+        player.onPiPStopped = { [weak player] in
+            PlaybackKeeper.shared.clear()
+            player?.stop()
+        }
+    }
+
+    private func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            if settings.keepPlayingInBackground && settings.autoPiPInBackground
+                && player.isPlaying && player.isPiPSupported && !player.isPiPActive {
+                if player.startPiP() {
+                    PlaybackKeeper.shared.model = player
+                    PlaybackKeeper.shared.room = detail?.room ?? room
+                    PlaybackKeeper.shared.needsReopen = false
                 }
-                return again.url
+            } else if !settings.keepPlayingInBackground {
+                wasPlayingBeforeBackground = player.isPlaying
+                player.player?.pause()
+            }
+        case .active:
+            if wasPlayingBeforeBackground, let avPlayer = player.player, avPlayer.timeControlStatus == .paused {
+                avPlayer.play()
+            }
+            wasPlayingBeforeBackground = false
+        default:
+            break
+        }
+    }
+
+    private func handleDisappear() {
+        pollTask?.cancel()
+        pollTask = nil
+        sleepTask?.cancel()
+        sleepTask = nil
+        switchTask?.cancel()
+        switchTask = nil
+        if showFullscreen || exitWithPiP || player.isPiPActive {
+            return
+        }
+        player.stop()
+        danmaku.stop()
+    }
+
+    private static func formatPopularity(_ value: Int64) -> String {
+        if value >= 100_000_000 {
+            return String(format: "%.1f亿", Double(value) / 100_000_000)
+        }
+        if value >= 10_000 {
+            return String(format: "%.1f万", Double(value) / 10_000)
+        }
+        return "\(value)"
+    }
+}
+
+// MARK: - 横屏全屏直播间
+
+private struct FullscreenRoomView: View {
+    let room: HuyaRoom
+    let detail: HuyaRoomDetail?
+    @ObservedObject var player: LivePlayerModel
+    @ObservedObject var danmaku: HuyaDanmaku
+    let qualities: [HuyaQuality]
+    let selectedQuality: HuyaQuality?
+    let availableLineTypes: [String]
+    let actualLineType: String?
+    let manualLineType: String?
+    let isSwitchingStream: Bool
+    let isFollowing: Bool
+    let onSelectQuality: (HuyaQuality) -> Void
+    let onSelectLine: (String?) -> Void
+    let onReload: () -> Void
+    let onFollow: () -> Void
+
+    @EnvironmentObject private var auth: HuyaAuth
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showControls = true
+    @State private var isLocked = false
+    @State private var showQualityPanel = false
+    @State private var showDanmakuPanel = false
+    @State private var showVideoPanel = false
+    @State private var showLogin = false
+    @State private var draft = ""
+    @State private var isSending = false
+    @State private var hideTask: Task<Void, Never>?
+    @FocusState private var inputFocused: Bool
+
+    private enum Panel {
+        case quality
+        case danmaku
+        case video
+    }
+
+    private var displayNick: String {
+        let value = detail?.profile?.nick ?? detail?.room.nick ?? room.nick
+        return value.isEmpty ? "主播" : value
+    }
+
+    private var displayAvatar: String {
+        detail?.profile?.avatar ?? detail?.room.avatar ?? room.avatar
+    }
+
+    private var popularity: String {
+        detail?.room.popularity ?? room.popularity
+    }
+
+    private var autoPiPEnabled: Bool {
+        settings.keepPlayingInBackground && settings.autoPiPInBackground
+    }
+
+    private var trimmedDraft: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSend: Bool {
+        auth.hasSendSession
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            PlayerSurface(
+                model: player,
+                gravity: settings.videoDisplayMode.videoGravity,
+                autoPiP: autoPiPEnabled,
+                isActiveSurface: true
+            )
+            .ignoresSafeArea()
+
+            if settings.danmakuEnabled && settings.danmakuOverlayEnabled {
+                DanmakuBulletOverlay(danmaku: danmaku)
+                    .ignoresSafeArea()
+            }
+
+            // 点击画面切换控件显隐（放在画面之上、状态浮层之下）
+            Color.clear
+                .contentShape(Rectangle())
+                .ignoresSafeArea()
+                .onTapGesture {
+                    handleTapBackground()
+                }
+
+            if player.isBuffering && player.failure == nil {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.2)
+                    .allowsHitTesting(false)
+            }
+
+            if let failure = player.failure {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text(failure)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        Haptic.light()
+                        player.retry()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Theme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                }
+                .padding(18)
+                .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+            if !isLocked && showControls {
+                controlsOverlay
+                    .transition(.opacity)
+            }
+
+            lockButton
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .padding(.leading, 18)
+                .opacity(isLocked || showControls ? 0.94 : 0)
+                .allowsHitTesting(isLocked || showControls)
+
+            if showQualityPanel || showDanmakuPanel || showVideoPanel {
+                sidePanel
+            }
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear {
+            OrientationManager.force(.landscape)
+            scheduleHide()
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            OrientationManager.force(.portrait)
+        }
+        .onChange(of: inputFocused) { _, focused in
+            if focused {
+                showControls = true
+                hideTask?.cancel()
+            } else {
+                scheduleHide()
+            }
+        }
+        .onChange(of: showLogin) { _, presented in
+            if !presented {
+                scheduleHide()
+            }
+        }
+        .sheet(isPresented: $showLogin) {
+            LoginView()
+                .environmentObject(auth)
+                .environmentObject(settings)
+                .environmentObject(toast)
+        }
+    }
+
+    // MARK: 横屏控件
+
+    private var controlsOverlay: some View {
+        VStack(spacing: 0) {
+            topBar
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
+                .background(
+                    LinearGradient(colors: [.black.opacity(0.78), .clear], startPoint: .top, endPoint: .bottom)
+                )
+            Spacer(minLength: 0)
+            bottomBar
+                .padding(.horizontal, 16)
+                .padding(.top, 28)
+                .padding(.bottom, 10)
+                .background(
+                    LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
+                )
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            PlayerGlassButton(icon: "xmark", size: 38) {
+                exitFullscreen()
+            }
+
+            RemoteImage(
+                url: URL(string: displayAvatar),
+                placeholderSymbol: "person.crop.circle.fill",
+                maxPixel: 120
+            )
+            .frame(width: 38, height: 38)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(displayNick)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(popularity.isEmpty ? "直播中" : "热度 \(popularity)")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+            }
+
+            Button {
+                onFollow()
+            } label: {
+                Text(isFollowing ? "已关注" : "关注")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isFollowing ? Color.white.opacity(0.88) : Color.black.opacity(0.82))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        isFollowing
+                            ? Color.white.opacity(0.22)
+                            : Color(red: 1.0, green: 0.84, blue: 0.23),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.pressable)
+
+            Spacer(minLength: 10)
+
+            topBarButton(icon: "textformat.size", title: "弹幕设置", active: showDanmakuPanel) {
+                togglePanel(.danmaku)
+            }
+            topBarButton(icon: "gearshape.fill", title: "视频设置", active: showVideoPanel) {
+                togglePanel(.video)
+            }
+            topBarButton(icon: "arrow.clockwise", title: "重新加载", active: false) {
+                onReload()
+                scheduleHide()
+            }
+            if player.isPiPSupported {
+                topBarButton(
+                    icon: player.isPiPActive ? "pip.exit" : "pip.enter",
+                    title: "画中画",
+                    active: player.isPiPActive
+                ) {
+                    togglePiP()
+                }
+            }
+        }
+    }
+
+    private func topBarButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptic.light()
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(active ? Theme.accent : .white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.black.opacity(0.44), in: Capsule())
+            .overlay(
+                Capsule().stroke(active ? Theme.accent.opacity(0.85) : Color.white.opacity(0.22), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.pressable)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 10) {
+            PlayerGlassButton(icon: player.isPlaying ? "pause.fill" : "play.fill", size: 38) {
+                player.togglePlayPause()
+            }
+
+            Button {
+                settings.danmakuEnabled.toggle()
+                Haptic.selection()
+                toast.show(
+                    settings.danmakuEnabled ? "弹幕已开启" : "弹幕已关闭",
+                    icon: "text.bubble",
+                    style: .info
+                )
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "text.bubble.fill")
+                        .font(.caption)
+                    Text(settings.danmakuEnabled ? "弹幕开" : "弹幕关")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(settings.danmakuEnabled ? Theme.accent : Color.white.opacity(0.75))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.44), in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        settings.danmakuEnabled ? Theme.accent.opacity(0.75) : Color.white.opacity(0.2),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.pressable)
+
+            Button {
+                togglePanel(.quality)
+            } label: {
+                HStack(spacing: 5) {
+                    if isSwitchingStream {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption)
+                    }
+                    Text(selectedQuality?.name ?? "画质线路")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 8, weight: .bold))
+                }
+                .foregroundStyle(showQualityPanel ? Theme.accent : .white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.44), in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        showQualityPanel ? Theme.accent.opacity(0.85) : Color.white.opacity(0.22),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.pressable)
+
+            Spacer(minLength: 8)
+
+            composer
+        }
+    }
+
+    @ViewBuilder
+    private var composer: some View {
+        if canSend {
+            HStack(spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: "text.bubble")
+                        .font(.caption)
+                        .foregroundStyle(inputFocused ? Theme.accent : Color.white.opacity(0.7))
+                    TextField("发个弹幕聊聊…", text: $draft)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .focused($inputFocused)
+                        .submitLabel(.send)
+                        .onSubmit { sendDanmaku() }
+                        .onChange(of: draft) { _, value in
+                            if value.count > 30 { draft = String(value.prefix(30)) }
+                        }
+                    if !draft.isEmpty {
+                        Text("\(draft.count)/30")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(draft.count >= 30 ? Theme.accent : Color.white.opacity(0.55))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(width: 300)
+                .background(.black.opacity(0.5), in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        inputFocused ? Theme.accent.opacity(0.85) : Color.white.opacity(0.22),
+                        lineWidth: 1
+                    )
+                )
+
+                Button {
+                    sendDanmaku()
+                } label: {
+                    Group {
+                        if isSending {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Text("发送")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: 64, height: 36)
+                    .background(
+                        trimmedDraft.isEmpty || isSending ? Color.white.opacity(0.22) : Theme.accent,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.pressable)
+                .disabled(trimmedDraft.isEmpty || isSending)
             }
         } else {
-            player.retryHandler = nil
+            Button {
+                Haptic.light()
+                hideTask?.cancel()
+                showLogin = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: auth.isLoggedIn ? "exclamationmark.shield" : "person.crop.circle.badge.plus")
+                        .font(.subheadline)
+                    Text(auth.isLoggedIn ? "登录状态无法发弹幕，点击重新登录" : "登录后发弹幕")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .frame(width: 300)
+                .background(Theme.accent.opacity(0.92), in: Capsule())
+            }
+            .buttonStyle(.pressable)
         }
-        player.play(url)
+    }
+
+    private var lockButton: some View {
+        Button {
+            toggleLock()
+        } label: {
+            Image(systemName: isLocked ? "lock.fill" : "lock.open.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.black.opacity(0.46), in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.2), lineWidth: 1))
+        }
+        .buttonStyle(.pressable)
+    }
+
+    @ViewBuilder
+    private var sidePanel: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            Group {
+                if showQualityPanel {
+                    QualityLinePanel(
+                        onClose: { dismissPanels() },
+                        qualities: qualities,
+                        selectedQuality: selectedQuality,
+                        availableLineTypes: availableLineTypes,
+                        actualLineType: actualLineType,
+                        manualLineType: manualLineType,
+                        isLoading: isSwitchingStream,
+                        onSelectQuality: { quality in onSelectQuality(quality) },
+                        onSelectLine: { type in onSelectLine(type) }
+                    )
+                } else if showDanmakuPanel {
+                    DanmakuSettingsView(onClose: { dismissPanels() })
+                } else if showVideoPanel {
+                    VideoSettingsView(onClose: { dismissPanels() })
+                }
+            }
+            .frame(width: 380)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background(Theme.panelBackground)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(width: 1)
+            }
+            .environment(\.colorScheme, .dark)
+        }
+        .transition(.move(edge: .trailing))
+    }
+
+    // MARK: 横屏交互
+
+    private func handleTapBackground() {
+        if showQualityPanel || showDanmakuPanel || showVideoPanel {
+            dismissPanels()
+            return
+        }
+        guard !isLocked else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showControls.toggle()
+        }
+        if showControls {
+            scheduleHide()
+        } else {
+            hideTask?.cancel()
+        }
+    }
+
+    private func toggleLock() {
+        Haptic.medium()
+        inputFocused = false
+        if isLocked {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isLocked = false
+                showControls = true
+            }
+            scheduleHide()
+        } else {
+            hideTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isLocked = true
+                showControls = false
+                closePanels()
+            }
+        }
+    }
+
+    private func togglePanel(_ panel: Panel) {
+        Haptic.light()
+        inputFocused = false
+        hideTask?.cancel()
+        showControls = true
+        withAnimation(.easeOut(duration: 0.22)) {
+            switch panel {
+            case .quality:
+                let wasOpen = showQualityPanel
+                closePanels()
+                showQualityPanel = !wasOpen
+            case .danmaku:
+                let wasOpen = showDanmakuPanel
+                closePanels()
+                showDanmakuPanel = !wasOpen
+            case .video:
+                let wasOpen = showVideoPanel
+                closePanels()
+                showVideoPanel = !wasOpen
+            }
+        }
+    }
+
+    private func dismissPanels() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            closePanels()
+        }
+        scheduleHide()
+    }
+
+    private func closePanels() {
+        showQualityPanel = false
+        showDanmakuPanel = false
+        showVideoPanel = false
+    }
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        guard !isLocked, !inputFocused, !showQualityPanel, !showDanmakuPanel, !showVideoPanel, !showLogin else { return }
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            if !isLocked && !inputFocused {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showControls = false
+                }
+            }
+        }
+    }
+
+    private func exitFullscreen() {
+        hideTask?.cancel()
+        inputFocused = false
+        dismiss()
+    }
+
+    private func sendDanmaku() {
+        let content = trimmedDraft
+        guard !content.isEmpty, !isSending else { return }
+        guard auth.hasSendSession else {
+            toast.show("登录状态无法发弹幕，请重新登录", icon: "person.crop.circle.badge.exclamationmark", style: .error)
+            showLogin = true
+            return
+        }
+        isSending = true
+        Haptic.light()
+        Task {
+            do {
+                try await danmaku.send(content, senderName: auth.nickname)
+                draft = ""
+                Haptic.success()
+                toast.show("弹幕已发送", icon: "paperplane.fill", style: .success)
+            } catch {
+                Haptic.error()
+                toast.show(error.localizedDescription, icon: "exclamationmark.triangle.fill", style: .error)
+            }
+            isSending = false
+        }
+    }
+
+    private func togglePiP() {
+        if player.isPiPActive {
+            player.stopPiP()
+            Haptic.light()
+            return
+        }
+        if player.startPiP() {
+            PlaybackKeeper.shared.model = player
+            PlaybackKeeper.shared.room = room
+            PlaybackKeeper.shared.needsReopen = false
+            Haptic.light()
+            toast.show("已进入画中画", icon: "pip.enter", style: .info)
+        } else {
+            toast.show("画面尚未准备好，请稍后再试", icon: "pip.exit", style: .error)
+        }
+        scheduleHide()
     }
 }
